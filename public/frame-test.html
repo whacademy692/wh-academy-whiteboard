@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; frame-src https://whacademypk.com https://www.whacademypk.com; connect-src 'none'" />
+    <title>Frame test</title>
+    <link rel="stylesheet" href="./frame-test.css" />
+  </head>
+  <body>
+    <h1>Can my site pages be shown inside the board?</h1>
+    <p>Open this page from the same address as your panels (for example admin.whacademypk.com/board/frame-test.html). Each box below should show a real page of your site. If a box stays blank or shows a grey sad-face, tell me which one.</p>
+    <p id="verdict" aria-live="polite">Checking…</p>
+    <div class="grid">
+      <section><h2>Exercise Solutions</h2><iframe id="f1" title="Exercise Solutions" src="https://whacademypk.com/games/exercise-solutions.html"></iframe></section>
+      <section><h2>Home page</h2><iframe id="f2" title="Home page" src="https://whacademypk.com/"></iframe></section>
+    </div>
+    <script src="./frame-test.js"></script>
+  </body>
+</html>
