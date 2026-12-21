@@ -93,9 +93,11 @@ with sync_playwright() as pw:
             check('eraser undo restores it', strokes(page)[0]['pages'][0] == 4, strokes(page))
             page.get_by_role('button', name='Pen', exact=True).click()
             # background change to blackboard switches colour
-            page.select_option('select.sel', 'black'); page.wait_for_timeout(800)
+            page.get_by_role('button', name='Page ▾').click()
+            page.select_option('select[aria-label="Page background"]', 'black'); page.wait_for_timeout(800)
             check('background saved', strokes(page)[0]['bg'][0] == 'black')
-            page.select_option('select.sel', 'math')
+            page.select_option('select[aria-label="Page background"]', 'math')
+            page.get_by_role('button', name='Page ▴').click()
             # side pane notes
             page.get_by_role('button', name='Notes', exact=True).first.click()
             page.fill('textarea.notes', 'Remember: Ex 2.3 Q4 uses the adjoint method')
@@ -104,7 +106,8 @@ with sync_playwright() as pw:
             # blank window drawing
             page.get_by_role('button', name='Blank window').click()
             sb = page.locator('.pane .surface__live').bounding_box()
-            page.mouse.move(sb['x'] + 60, sb['y'] + 60); page.mouse.down(); page.mouse.move(sb['x'] + 140, sb['y'] + 100, steps=5); page.mouse.up()
+            cy = sb['y'] + sb['height'] / 2
+            page.mouse.move(sb['x'] + 60, cy); page.mouse.down(); page.mouse.move(sb['x'] + 140, cy + 40, steps=5); page.mouse.up()
             page.wait_for_timeout(800)
             check('blank window ink saved separately', strokes(page)[0]['scratch'] == 1 and strokes(page)[0]['pages'][0] == 4, strokes(page))
             # add page
@@ -121,8 +124,9 @@ with sync_playwright() as pw:
             px = page.evaluate("""() => document.querySelectorAll('.thumb').length""")
             check('thumbnails render', px == 2, px)
             # pdf export
+            page.evaluate("window.showSaveFilePicker = undefined")
             with page.expect_download() as dl:
-                page.get_by_role('button', name='Save PDF', exact=True).click()
+                page.get_by_role('button', name='Save PDF').first.click()
             d = dl.value
             path = d.path()
             data = open(path, 'rb').read()
@@ -178,7 +182,8 @@ with sync_playwright() as pw:
     ex = [x for x in s if x['kind'] == 'exercise']
     check('exercise: ink saved on exercise board', ex and ex[0]['pages'] == [1] and ex[0]['bg'] == ['none'], s)
     with page.expect_download() as dl:
-        page.get_by_role('button', name='Save PDF', exact=True).click()
+        page.evaluate("window.showSaveFilePicker = undefined")
+        page.get_by_role('button', name='Save PDF').first.click()
     data = open(dl.value.path(), 'rb').read()
     check('exercise: pdf created', data[:5] == b'%PDF-')
     page.get_by_role('button', name='Keep board').click()

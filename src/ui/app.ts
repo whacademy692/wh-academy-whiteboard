@@ -1,5 +1,9 @@
 import { History } from '../core/history'
-import { drawBackground, drawStrokes } from '../core/render'
+import { BRAND_NAME, loadLogo, onLogoReady } from '../core/brand'
+import { setBrand } from '../core/brandstate'
+import { defaultNames, PPU_DEFAULT, PPU_MAX, PPU_MIN, resolvePlane } from '../core/plane'
+import { drawBackground, drawShape, drawStrokes } from '../core/render'
+import { SHAPE_GROUPS, SHAPE_LABELS, buildShape } from '../core/shapes'
 import {
   AutoSaver,
   deleteBoard,
@@ -15,12 +19,14 @@ import {
   BACKGROUNDS,
   ERASER_SIZES,
   HIGHLIGHTER_SIZES,
-  PAGE_H,
-  PAGE_W,
   PALETTE,
   PEN_SIZES,
+  TEXT_SIZES,
+  MORE_COLORS,
+  HIGHLIGHT_COLORS,
   hasInk,
   isDark,
+  isPlane,
   needsExport,
   newBoard,
   newPage,
@@ -30,10 +36,13 @@ import {
   type BoardKind,
   type BoardSummary,
   type Page,
+  type PlaneOpts,
+  type ShapeKind,
   type SideMode,
   type Tool,
+  pageSize,
 } from '../core/types'
-import { boardToPdf, downloadBlob, safeFileName } from '../export/pdf'
+import { boardToPdf, downloadBlob, safeFileName, savePdf } from '../export/pdf'
 import { h, modal, toast } from './dom'
 
 export interface AppConfig {
@@ -94,8 +103,26 @@ export class App {
   private pageIdx = 0
   private readonly hists = new Map<string, History>()
   private tool: Tool = 'pen'
-  private color: string = PALETTE[0]
-  private sizeIdx: Record<Tool, number> = { pen: 1, highlighter: 1, eraser: 1 }
+  private penColor: string = PALETTE[0]
+  private markColor: string = HIGHLIGHT_COLORS[0]
+  private pointLabel = true
+  private pointCoords = true
+  private get color(): string {
+    return this.tool === 'highlighter' ? this.markColor : this.penColor
+  }
+  private set color(c: string) {
+    if (this.tool === 'highlighter') this.markColor = c
+    else this.penColor = c
+  }
+  private sizeIdx: Record<Tool, number> = { pen: 1, highlighter: 1, eraser: 1, shape: 0, hand: 1, text: 1, point: 0 }
+  private shapeKind: ShapeKind = 'line'
+  private shapeFill = false
+  private panel: 'none' | 'shapes' | 'page' | 'colors' = 'none'
+  private readonly subEl = h('div', { class: 'subbar' })
+  private readonly zoomEl = h('div', { class: 'zoombar', role: 'group', 'aria-label': 'Zoom' })
+  private fitBtn = h('button', { class: 'btn', type: 'button', onClick: () => this.main.fitPage() }, 'Page')
+  private widthBtn = h('button', { class: 'btn', type: 'button', title: 'Fit the page width (scroll down for the rest)', onClick: () => this.main.fitWidth() }, 'Width')
+  private zoomLabel = h('button', { class: 'btn btn--zoom', type: 'button', title: 'Fit the whole page', onClick: () => this.main.fitPage() }, '100%')
   private fingerOk = false
   private sideTab: 'pages' | 'boards' = 'pages'
   private sideCollapsed = lsGet(LS_SIDE) ? lsGet(LS_SIDE) === 'collapsed' : window.innerWidth < 1100
@@ -125,7 +152,9 @@ export class App {
   private titleInput = h('input', { id: 'board-title', class: 'title', type: 'text', maxlength: '80', 'aria-label': 'Board title' })
   private statusEl = h('span', { class: 'status' })
   private exportBadge = h('span', { class: 'badge' })
-  private exportBtn = h('button', { class: 'btn btn--primary', type: 'button', onClick: () => void this.exportPdf() }, 'Save PDF')
+  private exportTick = h('span', { class: 'tick', 'aria-hidden': 'true' })
+  private exportBtn = h('button', { class: 'btn btn--primary', type: 'button', onClick: () => void this.exportPdf() }, 'Save PDF', this.exportTick)
+  private exporting = false
   private undoBtn = h('button', { class: 'btn', type: 'button', onClick: () => this.active.undo() }, 'Undo')
   private redoBtn = h('button', { class: 'btn', type: 'button', onClick: () => this.active.redo() }, 'Redo')
 
@@ -141,8 +170,13 @@ export class App {
       onFocus: (s: Surface) => this.setActive(s),
       onHistory: () => this.refreshHistoryButtons(),
     }
-    this.main = new Surface({ ...common, onChange: () => this.touch('main') })
-    this.scratch = new Surface({ ...common, onChange: () => this.touch('scratch') })
+    this.main = new Surface({
+      ...common,
+      onChange: () => this.touch('main'),
+      onView: () => this.refreshZoom(),
+      viewLocked: this.cfg.kind === 'exercise',
+    })
+    this.scratch = new Surface({ ...common, onChange: () => this.touch('scratch'), viewLocked: true })
     this.active = this.main
   }
 
@@ -150,6 +184,12 @@ export class App {
 
   async start(): Promise<void> {
     void requestPersistence()
+    loadLogo()
+    onLogoReady(() => {
+      this.main.render()
+      this.scratch.render()
+      this.renderSide()
+    })
     this.buildShell()
     try {
       this.boardList = (await listBoards()).filter((b) => b.kind === this.cfg.kind)
@@ -177,6 +217,7 @@ export class App {
     const stamp = new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
     const title = this.cfg.kind === 'exercise' ? `Exercise class ${stamp}` : `Whiteboard ${stamp}`
     const b = newBoard(title, this.cfg.kind, this.cfg.site ?? undefined)
+    if (this.cfg.kind !== 'exercise') this.main.matchScreen(b.pages[0])
     await putBoard(b)
     await this.openLoaded(b)
   }
@@ -184,6 +225,8 @@ export class App {
   private async openLoaded(b: Board): Promise<void> {
     await this.saver.flush()
     b.kind = b.kind ?? 'board'
+    for (const pg of [...b.pages, b.scratch]) if ((pg.bg as string) === 'axes') pg.bg = 'plane2d'
+    setBrand(b.brand !== false)
     this.board = b
     this.pageIdx = 0
     this.hists.clear()
@@ -193,6 +236,7 @@ export class App {
     this.attachPage()
     this.main.refit()
     this.applySide()
+    this.renderBar()
     this.boardList = (await listBoards()).filter((x) => x.kind === this.cfg.kind)
     this.renderSide()
     this.refreshStatus()
@@ -217,8 +261,22 @@ export class App {
   private toolState(): ToolState {
     const i = this.sizeIdx[this.tool]
     const size =
-      this.tool === 'pen' ? PEN_SIZES[i] : this.tool === 'highlighter' ? HIGHLIGHTER_SIZES[i] : ERASER_SIZES[i]
-    return { tool: this.tool, color: this.color, size }
+      this.tool === 'text'
+        ? TEXT_SIZES[i]
+        : this.tool === 'highlighter'
+          ? HIGHLIGHTER_SIZES[i]
+          : this.tool === 'eraser'
+            ? ERASER_SIZES[i]
+            : PEN_SIZES[i]
+    return {
+      tool: this.tool,
+      color: this.color,
+      size,
+      shape: this.shapeKind,
+      fill: this.shapeFill,
+      pointLabel: this.pointLabel,
+      pointCoords: this.pointCoords,
+    }
   }
 
   private attachPage(): void {
@@ -228,10 +286,12 @@ export class App {
   }
 
   private setActive(s: Surface): void {
+    const changed = this.active !== s
     this.active = s
     this.main.setFocused(s === this.main)
     this.scratch.setFocused(s === this.scratch)
     this.refreshHistoryButtons()
+    if (changed && this.board) this.renderSub()
   }
 
   private touch(_which: 'main' | 'scratch'): void {
@@ -258,11 +318,13 @@ export class App {
       this.saveState === 'saving' ? 'Saving…' : this.saveState === 'error' ? 'Save failed' : 'Saved on this device'
     this.statusEl.classList.toggle('is-error', this.saveState === 'error')
     const need = needsExport(this.board) && hasInk(this.board)
-    this.exportBadge.textContent = need ? 'Not saved as PDF' : 'PDF saved'
+    const ink = hasInk(this.board)
+    this.exportBadge.textContent = need ? 'Not saved as PDF' : ink ? 'PDF saved' : 'Nothing drawn yet'
     this.exportBadge.classList.toggle('is-warn', need)
     this.exportBadge.classList.toggle('is-ok', !need)
-    this.exportBtn.textContent = need ? 'Save PDF' : 'PDF saved ✓'
-    this.exportBtn.classList.toggle('btn--primary', need)
+    // The label never changes: the button always saves again. A tick shows the state.
+    this.exportTick.textContent = !need && ink ? ' ✓' : ''
+    this.exportBtn.title = !need && ink ? 'Saved before. Click to save a fresh PDF again.' : 'Save this board as a PDF'
   }
 
   // ---- shell -------------------------------------------------------------
@@ -271,13 +333,14 @@ export class App {
     this.root.classList.add('app')
     this.root.classList.toggle('is-exercise', this.cfg.kind === 'exercise')
 
-    this.mainBox.append(this.main.el, this.barFab)
+    this.mainBox.append(this.main.el, this.zoomEl, this.barFab)
     if (this.cfg.kind === 'exercise' && this.cfg.site) {
       this.iframe = h('iframe', {
         class: 'site',
         title: 'Site page under the pen',
         src: this.cfg.site,
         allow: 'fullscreen',
+        referrerpolicy: 'no-referrer',
       })
       this.main.frameEl.prepend(this.iframe)
       this.setDraw(false)
@@ -298,6 +361,7 @@ export class App {
     })
     this.barFab.hidden = true
     this.wireSplitter()
+    this.renderZoom()
     this.renderBar()
   }
 
@@ -318,41 +382,94 @@ export class App {
   private renderBar(): void {
     const bar = this.barEl
     bar.replaceChildren()
+    const exercise = this.cfg.kind === 'exercise'
 
+    const toolBtn = (t: Tool, label: string, extra = '') =>
+      h(
+        'button',
+        {
+          class: 'btn btn--tool' + (this.tool === t ? ' is-on' : '') + extra,
+          type: 'button',
+          'aria-pressed': this.tool === t,
+          onClick: () => this.setTool(t),
+        },
+        label,
+      )
     const tools = h('div', { class: 'grp', role: 'group', 'aria-label': 'Tools' })
-    ;(['pen', 'highlighter', 'eraser'] as Tool[]).forEach((t) =>
+    tools.append(toolBtn('pen', 'Pen'), toolBtn('highlighter', 'Marker'), toolBtn('eraser', 'Eraser'))
+    tools.append(
+      h(
+        'button',
+        {
+          class: 'btn btn--tool' + (this.tool === 'shape' ? ' is-on' : ''),
+          type: 'button',
+          'aria-pressed': this.tool === 'shape',
+          'aria-expanded': this.panel === 'shapes',
+          title: 'Draw shapes and diagrams',
+          onClick: () => {
+            this.tool = 'shape'
+            this.panel = this.panel === 'shapes' ? 'none' : 'shapes'
+            this.renderBar()
+          },
+        },
+        `Shapes ${this.panel === 'shapes' ? '▴' : '▾'}`,
+      ),
+    )
+    if (this.tool === 'shape') {
       tools.append(
         h(
           'button',
           {
-            class: 'btn btn--tool' + (this.tool === t ? ' is-on' : ''),
+            class: 'btn' + (this.shapeFill ? ' is-on' : ''),
             type: 'button',
-            'aria-pressed': this.tool === t,
-            onClick: () => this.setTool(t),
+            'aria-pressed': this.shapeFill,
+            title: 'Colour the inside of closed shapes lightly',
+            onClick: () => {
+              this.shapeFill = !this.shapeFill
+              this.renderBar()
+            },
           },
-          t === 'pen' ? 'Pen' : t === 'highlighter' ? 'Marker' : 'Eraser',
+          'Fill',
         ),
+      )
+    }
+    tools.append(toolBtn('text', 'Text'))
+    if (!exercise) tools.append(toolBtn('point', 'Point'), toolBtn('hand', 'Move'))
+
+    const colors = h('div', { class: 'grp', role: 'group', 'aria-label': 'Colour' })
+    const quick: readonly string[] = this.tool === 'highlighter' ? HIGHLIGHT_COLORS : PALETTE
+    const swatch = (c: string) => {
+      const b = h('button', {
+        class: 'swatch' + (this.color.toLowerCase() === c.toLowerCase() ? ' is-on' : ''),
+        type: 'button',
+        'aria-label': `Colour ${c}`,
+        'aria-pressed': this.color.toLowerCase() === c.toLowerCase(),
+        onClick: () => this.pickColor(c),
+      })
+      b.style.setProperty('--c', c)
+      return b
+    }
+    quick.forEach((c) => colors.append(swatch(c)))
+    if (!quick.some((c) => c.toLowerCase() === this.color.toLowerCase())) colors.append(swatch(this.color))
+    colors.append(
+      h(
+        'button',
+        {
+          class: 'btn' + (this.panel === 'colors' ? ' is-on' : ''),
+          type: 'button',
+          'aria-expanded': this.panel === 'colors',
+          title: 'Many more colours, and your own colour',
+          onClick: () => {
+            this.panel = this.panel === 'colors' ? 'none' : 'colors'
+            this.renderBar()
+          },
+        },
+        `Colours ${this.panel === 'colors' ? '▴' : '▾'}`,
       ),
     )
 
-    const colors = h('div', { class: 'grp', role: 'group', 'aria-label': 'Colour' })
-    PALETTE.forEach((c) => {
-      const b = h('button', {
-        class: 'swatch' + (this.color === c ? ' is-on' : ''),
-        type: 'button',
-        'aria-label': `Colour ${c}`,
-        'aria-pressed': this.color === c,
-        onClick: () => {
-          this.color = c
-          if (this.tool === 'eraser') this.tool = 'pen'
-          this.renderBar()
-        },
-      })
-      b.style.setProperty('--c', c)
-      colors.append(b)
-    })
-
     const sizes = h('div', { class: 'grp', role: 'group', 'aria-label': 'Size' })
+    const sizeTool: Tool = this.tool === 'hand' ? 'pen' : this.tool
     ;[0, 1, 2].forEach((i) => {
       const dot = h('span', { class: 'dot' })
       dot.style.setProperty('--d', `${10 + i * 8}px`)
@@ -360,12 +477,12 @@ export class App {
         h(
           'button',
           {
-            class: 'btn btn--size' + (this.sizeIdx[this.tool] === i ? ' is-on' : ''),
+            class: 'btn btn--size' + (this.sizeIdx[sizeTool] === i ? ' is-on' : ''),
             type: 'button',
             'aria-label': ['Small', 'Medium', 'Large'][i],
-            'aria-pressed': this.sizeIdx[this.tool] === i,
+            'aria-pressed': this.sizeIdx[sizeTool] === i,
             onClick: () => {
-              this.sizeIdx[this.tool] = i
+              this.sizeIdx[sizeTool] = i
               this.renderBar()
             },
           },
@@ -384,7 +501,7 @@ export class App {
 
     const parts: HTMLElement[] = [tools, colors, sizes, edit]
 
-    if (this.cfg.kind === 'exercise') {
+    if (exercise) {
       parts.push(
         h(
           'div',
@@ -395,10 +512,26 @@ export class App {
         ),
       )
     } else {
-      const sel = h('select', { class: 'sel', 'aria-label': 'Page background', onChange: (e: Event) => this.setBackground((e.target as HTMLSelectElement).value as Background) })
-      const cur = this.active.currentPage?.bg ?? 'white'
-      BACKGROUNDS.forEach((b) => sel.append(h('option', { value: b.id, selected: b.id === cur }, b.label)))
-      parts.push(h('div', { class: 'grp' }, sel))
+      parts.push(
+        h(
+          'div',
+          { class: 'grp' },
+          h(
+            'button',
+            {
+              class: 'btn' + (this.panel === 'page' ? ' is-on' : ''),
+              type: 'button',
+              'aria-expanded': this.panel === 'page',
+              title: 'Background, graph paper, portrait or landscape, logo',
+              onClick: () => {
+                this.panel = this.panel === 'page' ? 'none' : 'page'
+                this.renderBar()
+              },
+            },
+            `Page ${this.panel === 'page' ? '▴' : '▾'}`,
+          ),
+        ),
+      )
     }
 
     parts.push(
@@ -416,11 +549,311 @@ export class App {
         h('button', { class: 'btn', type: 'button', onClick: () => void this.toggleFullscreen() }, 'Full'),
         h('button', { class: 'btn', type: 'button', onClick: () => this.setBarHidden(true) }, 'Hide bar'),
       ),
-      
     )
-    bar.append(...parts)
+    bar.append(...parts, this.subEl)
+    this.renderSub()
     this.refreshHistoryButtons()
     this.refreshStatus()
+    this.syncCursor()
+  }
+
+  private pickColor(c: string): void {
+    if (this.tool === 'eraser' || this.tool === 'hand') this.tool = 'pen'
+    this.color = c
+    this.renderBar()
+  }
+
+  private syncCursor(): void {
+    this.main.el.classList.toggle('is-hand', this.tool === 'hand')
+    this.scratch.el.classList.toggle('is-hand', this.tool === 'hand')
+  }
+
+  // ---- second row: shapes, page settings, graph-paper settings ----------------
+
+  private renderSub(): void {
+    const sub = this.subEl
+    sub.replaceChildren()
+    this.barEl.querySelector(':scope > .tray')?.remove()
+    if (this.panel === 'shapes') this.barEl.append(this.shapesTray())
+    if (this.panel === 'colors') this.barEl.append(this.colorsTray())
+    const opts = this.toolOptions()
+    if (opts) sub.append(opts)
+    if (this.panel === 'page' && this.cfg.kind !== 'exercise') sub.append(this.pageSettings())
+    const pg = this.active.currentPage
+    if (pg && isPlane(pg.bg) && this.cfg.kind !== 'exercise') sub.append(this.planeSettings(pg))
+    sub.hidden = sub.childElementCount === 0
+    requestAnimationFrame(() => {
+      this.main.refit()
+      this.scratch.refit()
+    })
+  }
+
+  /** A small row under the toolbar for the tool in use (text symbols, point labels). */
+  private toolOptions(): HTMLElement | null {
+    if (this.tool === 'text') {
+      const row = h('div', { class: 'psettings', role: 'group', 'aria-label': 'Label symbols' })
+      row.append(h('span', { class: 'fld__t' }, 'Click on the page, type, press Enter.'))
+      for (const sym of ['θ', 'α', 'β', 'π', 'λ', 'Δ', '∠', '°', '√', '²', '³', '±', '×', '÷', '≤', '≥', '≠', '∞', '→']) {
+        const b = h('button', { class: 'btn btn--sym', type: 'button', 'aria-label': `Insert ${sym}` }, sym)
+        // keep the focus in the text box while a symbol is inserted
+        b.addEventListener('mousedown', (e) => e.preventDefault())
+        b.addEventListener('click', () => this.active.insertText(sym))
+        row.append(b)
+      }
+      return row
+    }
+    if (this.tool === 'point') {
+      const row = h('div', { class: 'psettings', role: 'group', 'aria-label': 'Point labels' })
+      const tg = (label: string, get: () => boolean, set: (v: boolean) => void, hint: string) => {
+        const b = h('button', { class: 'btn' + (get() ? ' is-on' : ''), type: 'button', 'aria-pressed': get(), title: hint }, `${label}: ${get() ? 'On' : 'Off'}`)
+        b.addEventListener('click', () => {
+          set(!get())
+          b.classList.toggle('is-on', get())
+          b.setAttribute('aria-pressed', String(get()))
+          b.textContent = `${label}: ${get() ? 'On' : 'Off'}`
+        })
+        return b
+      }
+      row.append(
+        h('span', { class: 'fld__t' }, 'Click to put a point.'),
+        tg('Letter', () => this.pointLabel, (v) => (this.pointLabel = v), 'Write A, B, C next to each point'),
+        tg('Coordinates', () => this.pointCoords, (v) => (this.pointCoords = v), 'Write (x, y) next to the point on a graph'),
+      )
+      return row
+    }
+    return null
+  }
+
+  private colorsTray(): HTMLElement {
+    const wrap = h('div', { class: 'tray tray--colors', role: 'group', 'aria-label': 'Colours' })
+    const input = h('input', { class: 'colorin', type: 'color', value: /^#[0-9a-f]{6}$/i.test(this.color) ? this.color : '#2563eb', 'aria-label': 'Choose any colour' })
+    input.addEventListener('input', () => {
+      this.color = input.value
+      if (this.tool === 'eraser' || this.tool === 'hand') this.tool = 'pen'
+    })
+    input.addEventListener('change', () => this.renderBar())
+    wrap.append(
+      h('div', { class: 'tray__head' }, h('span', { class: 'tray__hint' }, 'Pick a colour, or make your own:'), input, h('button', { class: 'btn', type: 'button', onClick: () => { this.panel = 'none'; this.renderBar() } }, 'Close')),
+    )
+    const grid = (list: readonly string[]) => {
+      const g = h('div', { class: 'cgrid' })
+      list.forEach((c) => {
+        const b = h('button', {
+          class: 'swatch' + (this.color.toLowerCase() === c.toLowerCase() ? ' is-on' : ''),
+          type: 'button',
+          'aria-label': `Colour ${c}`,
+          onClick: () => this.pickColor(c),
+        })
+        b.style.setProperty('--c', c)
+        g.append(b)
+      })
+      return g
+    }
+    wrap.append(h('span', { class: 'tray__label' }, 'Marker colours'), grid(HIGHLIGHT_COLORS), h('span', { class: 'tray__label' }, 'All colours'), grid(MORE_COLORS))
+    return wrap
+  }
+
+  private shapesTray(): HTMLElement {
+    const wrap = h('div', { class: 'tray', role: 'group', 'aria-label': 'Shapes' })
+    wrap.append(h('div', { class: 'tray__head' }, h('span', { class: 'tray__hint' }, 'Pick a shape, then drag on the page. Use Fill in the toolbar to colour the inside.'), h('button', { class: 'btn', type: 'button', onClick: () => { this.panel = 'none'; this.renderBar() } }, 'Close')))
+    for (const g of SHAPE_GROUPS) {
+      const row = h('div', { class: 'tray__row' }, h('span', { class: 'tray__label' }, g.label))
+      for (const k of g.kinds) {
+        const cv = h('canvas', { class: 'shapethumb', width: '96', height: '64', 'aria-hidden': 'true' })
+        const ctx = cv.getContext('2d')
+        if (ctx) {
+          ctx.lineCap = 'round'
+          const sq = k === 'square' || k === 'circle' || k === 'cube' || k === 'sphere'
+          const paths = buildShape(k, { x0: sq ? 26 : 10, y0: 10, x1: sq ? 70 : 86, y1: 54, size: 3 })
+          drawShape(ctx, '#1e293b', 3, { kind: k, paths, fill: false })
+        }
+        row.append(
+          h(
+            'button',
+            {
+              class: 'shapebtn' + (this.shapeKind === k ? ' is-on' : ''),
+              type: 'button',
+              'aria-pressed': this.shapeKind === k,
+              onClick: () => {
+                this.shapeKind = k
+                this.tool = 'shape'
+                this.panel = 'none' // the picker closes so the whole page is free to draw on
+                this.renderBar()
+              },
+            },
+            cv,
+            h('span', { class: 'shapebtn__t' }, SHAPE_LABELS[k]),
+          ),
+        )
+      }
+      wrap.append(row)
+    }
+    return wrap
+  }
+
+  private pageSettings(): HTMLElement {
+    const pg = this.active.currentPage
+    const wrap = h('div', { class: 'psettings' })
+    const sel = h('select', { class: 'sel', 'aria-label': 'Page background', onChange: (e: Event) => this.setBackground((e.target as HTMLSelectElement).value as Background) })
+    BACKGROUNDS.forEach((b) => sel.append(h('option', { value: b.id, selected: b.id === (pg?.bg ?? 'white') }, b.label)))
+    const port = pg?.orient === 'port' && !pg?.size
+    const scr = !!pg?.size
+    const land = !port && !scr
+    wrap.append(
+      h('label', { class: 'fld' }, h('span', {}, 'Background'), sel),
+      h(
+        'div',
+        { class: 'grp', role: 'group', 'aria-label': 'Page shape' },
+        h('button', { class: 'btn' + (scr ? ' is-on' : ''), type: 'button', 'aria-pressed': scr, title: 'Make the page exactly as big as the screen: no empty edges', onClick: () => this.fitToScreen() }, 'Fit to screen'),
+        h('button', { class: 'btn' + (land ? ' is-on' : ''), type: 'button', 'aria-pressed': land, onClick: () => this.setOrientation('land') }, 'Landscape'),
+        h('button', { class: 'btn' + (port ? ' is-on' : ''), type: 'button', 'aria-pressed': port, onClick: () => this.setOrientation('port') }, 'Portrait'),
+      ),
+      h(
+        'button',
+        {
+          class: 'btn' + (this.board.brand !== false ? ' is-on' : ''),
+          type: 'button',
+          'aria-pressed': this.board.brand !== false,
+          title: 'Show the W.H. Academy logo on every page and in the PDF',
+          onClick: () => {
+            this.board.brand = this.board.brand === false
+            setBrand(this.board.brand !== false)
+            this.main.render()
+            this.scratch.render()
+            this.touch('main')
+            this.renderBar()
+          },
+        },
+        'Logo on pages',
+      ),
+    )
+    return wrap
+  }
+
+  private planeSettings(pg: Page): HTMLElement {
+    const wrap = h('div', { class: 'psettings psettings--plane', role: 'group', 'aria-label': 'Graph settings' })
+    const rp = resolvePlane(pg.bg, pg.plane)
+    const dn = defaultNames(pg.bg)
+    const surface = this.active
+    const edit = (fn: (o: PlaneOpts) => void) => {
+      const o: PlaneOpts = pg.plane ?? (pg.plane = {})
+      fn(o)
+      surface.planeChanged()
+    }
+    const nameInput = (label: string, key: 'xName' | 'yName' | 'zName', def: string) => {
+      const inp = h('input', {
+        class: 'fld__in',
+        type: 'text',
+        maxlength: '12',
+        value: pg.plane?.[key] ?? def,
+        placeholder: def,
+        'aria-label': `${label} name`,
+        autocomplete: 'off',
+        spellcheck: 'false',
+      })
+      inp.addEventListener('input', () =>
+        edit((o) => {
+          const v = inp.value.trim()
+          if (v) o[key] = v
+          else delete o[key]
+        }),
+      )
+      return h('label', { class: 'fld' }, h('span', {}, label), inp)
+    }
+    const kind = rp.kind
+    wrap.append(
+      nameInput(kind === 'argand' ? 'Real' : 'Name x', 'xName', dn.x),
+      nameInput(kind === 'argand' ? 'Imag.' : 'Name y', 'yName', dn.y),
+    )
+    if (kind === 'plane3d') wrap.append(nameInput('Name z', 'zName', dn.z))
+
+    const toggle = (label: string, key: 'grid' | 'numbers' | 'snap', cur: boolean, hint: string) => {
+      let on = cur
+      const b = h(
+        'button',
+        {
+          class: 'btn' + (on ? ' is-on' : ''),
+          type: 'button',
+          'aria-pressed': on,
+          title: hint,
+          onClick: () => {
+            on = !on
+            b.classList.toggle('is-on', on)
+            b.setAttribute('aria-pressed', String(on))
+            b.textContent = `${label}: ${on ? 'On' : 'Off'}`
+            edit((o) => {
+              o[key] = on
+            })
+          },
+        },
+        `${label}: ${on ? 'On' : 'Off'}`,
+      )
+      return b
+    }
+    wrap.append(
+      toggle('Grid', 'grid', rp.grid, 'Show or hide the grid lines (axes stay)'),
+      ...(kind === 'plane3d' ? [] : [toggle('Snap', 'snap', pg.plane?.snap !== false, 'Points land exactly on grid numbers')]),
+      toggle('Numbers', 'numbers', rp.numbers, 'Show or hide the numbers on the axes'),
+    )
+    const zoomBy = (f: number) =>
+      edit((o) => {
+        o.ppu = Math.min(PPU_MAX, Math.max(PPU_MIN, (resolvePlane(pg.bg, o).ppu || PPU_DEFAULT) * f))
+      })
+    wrap.append(
+      h(
+        'div',
+        { class: 'grp', role: 'group', 'aria-label': 'Axis scale' },
+        h('span', { class: 'fld__t' }, 'Scale'),
+        h('button', { class: 'btn', type: 'button', 'aria-label': 'Zoom the axes out', onClick: () => zoomBy(1 / 1.25) }, '−'),
+        h('button', { class: 'btn', type: 'button', 'aria-label': 'Zoom the axes in', onClick: () => zoomBy(1.25) }, '+'),
+        h('button', { class: 'btn', type: 'button', title: 'Back to the normal scale', onClick: () => edit((o) => { delete o.ppu }) }, 'Reset'),
+      ),
+      h(
+        'div',
+        { class: 'grp', role: 'group', 'aria-label': 'Origin position' },
+        h('span', { class: 'fld__t' }, 'Origin'),
+        h('button', { class: 'btn', type: 'button', title: 'Origin in the middle: all four quadrants', onClick: () => edit((o) => { delete o.ox; delete o.oy }) }, 'Centre'),
+        h('button', { class: 'btn', type: 'button', title: 'Origin at the lower left: first quadrant only', onClick: () => edit((o) => { o.ox = 0.12; o.oy = kind === 'plane3d' ? 0.72 : 0.88 }) }, 'Corner'),
+      ),
+    )
+    return wrap
+  }
+
+  // ---- zoom bar ------------------------------------------------------------
+
+  private renderZoom(): void {
+    const z = this.zoomEl
+    z.replaceChildren()
+    if (this.cfg.kind === 'exercise') {
+      z.hidden = true
+      return
+    }
+    z.append(
+      h('button', { class: 'btn', type: 'button', 'aria-label': 'Zoom out', onClick: () => this.main.zoomBy(1 / 1.25) }, '−'),
+      this.zoomLabel,
+      h('button', { class: 'btn', type: 'button', 'aria-label': 'Zoom in', onClick: () => this.main.zoomBy(1.25) }, '+'),
+      this.fitBtn,
+      this.widthBtn,
+      h('button', { class: 'btn', type: 'button', title: 'Make the page exactly as big as the screen: no empty edges', onClick: () => this.fitToScreen() }, 'Fit screen'),
+    )
+  }
+
+  private refreshZoom(): void {
+    this.zoomLabel.textContent = `${this.main.zoomPercent}%`
+    const plane = this.main.isPlanePage
+    this.fitBtn.textContent = plane ? 'Reset' : 'Page'
+    this.fitBtn.title = plane ? 'Back to the starting scale and place of the axes' : 'Fit the whole page in view'
+    this.widthBtn.hidden = plane
+  }
+
+  private fitToScreen(): void {
+    this.active.fitToScreen()
+    this.renderBar()
+  }
+
+  private setOrientation(o: 'land' | 'port'): void {
+    this.active.setOrientation(o)
+    this.renderBar()
   }
 
   private setBarHidden(hide: boolean): void {
@@ -434,16 +867,25 @@ export class App {
 
   private setTool(t: Tool): void {
     this.tool = t
+    if (t !== 'shape' && this.panel === 'shapes') this.panel = 'none'
+    if (t !== 'text') this.main.commitText()
     this.renderBar()
   }
 
   private setBackground(bg: Background): void {
     const surf = this.active
     const prev = surf.currentPage?.bg
+    const pl = surf.currentPage?.plane
+    if (pl) {
+      // axis names belong to the kind of graph: back to that graph's own names
+      delete pl.xName
+      delete pl.yName
+      delete pl.zName
+    }
     surf.setBackground(bg)
     // keep ink visible: black ink on a blackboard is invisible, white chalk on white too
-    if (isDark(bg) && this.color === PALETTE[0]) this.color = PALETTE[1]
-    else if (prev && isDark(prev) && !isDark(bg) && this.color === PALETTE[1]) this.color = PALETTE[0]
+    if (isDark(bg) && this.penColor === PALETTE[0]) this.penColor = PALETTE[1]
+    else if (prev && isDark(prev) && !isDark(bg) && this.penColor === PALETTE[1]) this.penColor = PALETTE[0]
     this.renderBar()
   }
 
@@ -472,7 +914,10 @@ export class App {
 
   private addPage(): void {
     const bg: Background = this.cfg.kind === 'exercise' ? 'none' : (this.page.bg === 'none' ? 'white' : this.page.bg)
-    this.board.pages.splice(this.pageIdx + 1, 0, newPage(bg, this.cfg.site ?? undefined))
+    const np = newPage(bg, this.cfg.site ?? undefined, this.page.orient)
+    if (this.page.size) np.size = { ...this.page.size }
+    if (this.page.plane && this.cfg.kind !== 'exercise') np.plane = { ...this.page.plane }
+    this.board.pages.splice(this.pageIdx + 1, 0, np)
     this.touch('main')
     this.selectPage(this.pageIdx + 1)
   }
@@ -483,8 +928,11 @@ export class App {
       id: uid(),
       bg: src.bg,
       site: src.site,
-      strokes: src.strokes.map((s) => ({ ...s, id: uid(), pts: [...s.pts] })),
+      strokes: src.strokes.map((s) => ({ ...structuredClone(s), id: uid() })),
     }
+    if (src.orient) copy.orient = src.orient
+    if (src.size) copy.size = { ...src.size }
+    if (src.plane) copy.plane = { ...src.plane }
     this.board.pages.splice(this.pageIdx + 1, 0, copy)
     this.touch('main')
     this.selectPage(this.pageIdx + 1)
@@ -599,7 +1047,13 @@ export class App {
       },
       this.sideCollapsed ? '»' : '«  Collapse',
     )
-    side.append(toggle)
+    const brand = h(
+      'div',
+      { class: 'brand' },
+      h('img', { class: 'brand__logo', src: './logo.png', alt: '', width: '40', height: '40' }),
+      this.sideCollapsed ? null : h('span', { class: 'brand__t' }, BRAND_NAME),
+    )
+    side.append(brand, toggle)
 
     if (this.sideCollapsed) {
       // rail: just the page numbers
@@ -637,14 +1091,17 @@ export class App {
     )
     wrap.append(actions)
     this.board.pages.forEach((p, i) => {
-      const cv = h('canvas', { class: 'thumb', width: '240', height: '135' })
+      const sz = pageSize(p)
+      const tw = 240
+      const th = Math.round((tw * sz.h) / sz.w)
+      const cv = h('canvas', { class: 'thumb' + (p.orient === 'port' ? ' thumb--port' : ''), width: String(tw), height: String(th) })
       const ctx = cv.getContext('2d')
       if (ctx) {
-        const k = cv.width / PAGE_W
+        const k = cv.width / sz.w
         ctx.fillStyle = '#eef0f4'
         ctx.fillRect(0, 0, cv.width, cv.height)
         ctx.setTransform(k, 0, 0, k, 0, 0)
-        drawBackground(ctx, p.bg)
+        drawBackground(ctx, p.bg, sz.w, sz.h, p.plane)
         drawStrokes(ctx, p.strokes)
       }
       wrap.append(
@@ -656,7 +1113,6 @@ export class App {
         ),
       )
     })
-    void PAGE_H
     return wrap
   }
 
@@ -759,29 +1215,55 @@ export class App {
   }
 
   private async exportBoard(b: Board): Promise<void> {
-    toast('Preparing PDF…')
+    if (this.exporting) return
+    this.exporting = true
+    const name = safeFileName(b.title)
+    let out: Awaited<ReturnType<typeof savePdf>>
     try {
-      const blob = await boardToPdf(b)
-      downloadBlob(blob, safeFileName(b.title))
-      b.exportedAt = Date.now()
-      if (b.id === this.board.id) this.board.exportedAt = b.exportedAt
-      await putBoard(b)
-      await this.refreshBoardList()
-      this.renderSide()
-      this.refreshStatus()
+      // the save window (where the browser has one) opens straight from this click
+      out = await savePdf(async () => {
+        toast('Preparing PDF…')
+        return boardToPdf(b)
+      }, name)
     } catch {
+      this.exporting = false
       toast('PDF could not be created. Your board is still safe on this device.')
       return
     }
-    const del = await modal<boolean>(
-      'PDF saved',
-      'The PDF is in your downloads. Delete this board from this device now? You can also keep it and delete it later from the Boards tab.',
-      [
-        { label: 'Keep board', value: false, kind: 'primary' },
-        { label: 'Delete board', value: true, kind: 'danger' },
-      ],
-    )
-    if (del) await this.removeBoard(b.id)
+    this.exporting = false
+    if (out.result === 'cancelled') {
+      toast('PDF not saved.')
+      return
+    }
+    b.exportedAt = Date.now()
+    if (b.id === this.board.id) this.board.exportedAt = b.exportedAt
+    try {
+      await putBoard(b)
+      await this.refreshBoardList()
+    } catch {
+      /* the PDF itself is saved; the badge just may not update */
+    }
+    this.renderSide()
+    this.refreshStatus()
+    const where = out.result === 'saved' ? `Saved as “${out.name}”.` : `“${out.name}” is in your downloads.`
+    toast(`PDF saved. ${where}`)
+    for (;;) {
+      const next = await modal<'keep' | 'delete' | 'again'>(
+        'PDF saved',
+        `${where} Delete this board from this device now? You can also keep it and delete it later from the Boards tab. If the file did not appear, use “Download again”.`,
+        [
+          { label: 'Keep board', value: 'keep', kind: 'primary' },
+          { label: 'Download again', value: 'again' },
+          { label: 'Delete board', value: 'delete', kind: 'danger' },
+        ],
+      )
+      if (next === 'again') {
+        downloadBlob(out.blob, name)
+        continue
+      }
+      if (next === 'delete') await this.removeBoard(b.id)
+      return
+    }
   }
 
   private async toggleFullscreen(): Promise<void> {
@@ -809,5 +1291,15 @@ export class App {
     } else if (!mod && e.key === 'p') this.setTool('pen')
     else if (!mod && e.key === 'h') this.setTool('highlighter')
     else if (!mod && e.key === 'e') this.setTool('eraser')
+    else if (!mod && e.key === 't') this.setTool('text')
+    else if (!mod && e.key === 'o' && this.cfg.kind !== 'exercise') this.setTool('point')
+    else if (!mod && e.key === 'v' && this.cfg.kind !== 'exercise') this.setTool('hand')
+    else if (!mod && e.key === 's') {
+      this.tool = 'shape'
+      this.panel = 'shapes'
+      this.renderBar()
+    } else if (!mod && (e.key === '+' || e.key === '=')) this.main.zoomBy(1.25)
+    else if (!mod && (e.key === '-' || e.key === '_')) this.main.zoomBy(1 / 1.25)
+    else if (!mod && e.key === '0') this.main.fitPage()
   }
 }

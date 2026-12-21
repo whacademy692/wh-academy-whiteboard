@@ -1,16 +1,27 @@
-import { hitAlong } from './geometry'
-import { History, makeDelOp } from './history'
-import { drawBackground, drawStroke, drawStrokes, polygonPath } from './render'
-import { strokePolygon } from './geometry'
-import type { Background, Page, Stroke, Tool } from './types'
-import { PAGE_H, PAGE_W, uid } from './types'
+import { hitAlong, strokePolygon, textWidth } from './geometry'
+import { History, makeDelOp, type Op } from './history'
+import { IDENTITY, inkXf, rebaseStrokes, sameXf, type InkXf } from './inkxf'
+import { PPU_DEFAULT, PPU_MAX, PPU_MIN, fmtNum, niceStep, resolvePlane } from './plane'
+import { TEXT_FONT, drawBackground, drawShape, drawStroke, drawStrokes, polygonPath } from './render'
+import { buildShape, shapeBigEnough } from './shapes'
+import { brandOn } from './brandstate'
+import { drawBrand } from './brand'
+import { isDark, isPlane, pageSize, screenPageSize, uid } from './types'
+import type { Background, Orient, Page, ShapeKind, ShapeMeta, Stroke, Tool } from './types'
 
 export interface ToolState {
   tool: Tool
   color: string
-  /** line width (pen/highlighter) or eraser radius*2, in logical px */
+  /** line width (pen/highlighter/shape), eraser diameter or text size, in screen px at the start */
   size: number
+  shape: ShapeKind
+  fill: boolean
+  /** point tool: write the letter (A, B, C...) and/or the coordinates next to the point */
+  pointLabel: boolean
+  pointCoords: boolean
 }
+
+export type FitMode = 'page' | 'width' | 'free'
 
 export interface SurfaceOptions {
   getTool(): ToolState
@@ -21,12 +32,23 @@ export interface SurfaceOptions {
   /** this surface was touched: it becomes the target of undo/redo/clear */
   onFocus(s: Surface): void
   onHistory(): void
+  /** the zoom or position changed */
+  onView?(): void
+  /** this surface never zooms (exercise screens, side window): always fits the page */
+  viewLocked?: boolean
 }
 
+const MIN_ZOOM = 0.4
+const MAX_ZOOM = 8
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+
 /**
- * One drawing page on screen: a background+strokes canvas and a live canvas for
- * the stroke being drawn. Strokes are stored in logical page units, so the page
- * looks the same at any screen size and exports crisply.
+ * One drawing page on screen. Two canvases fill the area: one with the background and
+ * the finished strokes, one for the stroke being drawn. A small "camera" (scale and
+ * offset) maps page units to screen pixels, so zooming and panning stay sharp at any
+ * level. On a graph page the zoom works on the axes instead (like GeoGebra): the grid
+ * and numbers are redrawn for the new scale and the ink stays on its coordinates.
  */
 export class Surface {
   readonly el: HTMLDivElement
@@ -40,11 +62,33 @@ export class Surface {
   private ro: ResizeObserver
   private penSeen = false
   private activeId: number | null = null
+  private activeType = ''
   private current: Stroke | null = null
+  private shapeDrag: { x0: number; y0: number; x1: number; y1: number } | null = null
+  private panDrag: { sx: number; sy: number; tx: number; ty: number; ox: number; oy: number } | null = null
   private erasing: { last: [number, number]; removed: Stroke[]; orig: Stroke[] } | null = null
+  private touches = new Map<number, { x: number; y: number }>()
+  private gesture: {
+    d0: number
+    s0: number
+    mx0: number
+    my0: number
+    tx0: number
+    ty0: number
+    ppu0: number
+    ox0: number
+    oy0: number
+  } | null = null
+  private editor: { input: HTMLInputElement; x: number; y: number; fs: number; color: string; done: boolean } | null = null
   private cssW = 0
   private cssH = 0
-  private scale = 1
+  private dpr = 1
+  /** page units -> css px: x = tx + s * pageX */
+  private s = 1
+  private tx = 0
+  private ty = 0
+  private fit: FitMode = 'page'
+  private raf = 0
   focused = false
 
   constructor(private readonly opts: SurfaceOptions) {
@@ -56,8 +100,7 @@ export class Surface {
     this.live = document.createElement('canvas')
     this.base.className = 'surface__base'
     this.live.className = 'surface__live'
-    this.frame.append(this.base, this.live)
-    this.el.append(this.frame)
+    this.el.append(this.frame, this.base, this.live)
     this.baseCtx = this.base.getContext('2d')!
     this.liveCtx = this.live.getContext('2d')!
 
@@ -65,8 +108,11 @@ export class Surface {
     this.live.addEventListener('pointermove', (e) => this.move(e))
     this.live.addEventListener('pointerup', (e) => this.up(e))
     this.live.addEventListener('pointercancel', (e) => this.up(e))
-    this.live.addEventListener('pointerleave', () => this.clearLive())
+    this.live.addEventListener('pointerleave', () => {
+      if (this.activeId === null) this.clearLive()
+    })
     this.live.addEventListener('contextmenu', (e) => e.preventDefault())
+    this.live.addEventListener('wheel', (e) => this.wheel(e), { passive: false })
 
     this.ro = new ResizeObserver(() => this.refit())
     this.ro.observe(this.el)
@@ -92,6 +138,7 @@ export class Surface {
   /** Let clicks and scrolls reach whatever is under the ink (a framed site page). */
   setPassThrough(on: boolean): void {
     this.el.classList.toggle('is-passthrough', on)
+    if (on) this.commitText()
   }
 
   setFocused(f: boolean): void {
@@ -101,60 +148,323 @@ export class Surface {
 
   setPage(page: Page | null, hist: History | null): void {
     this.cancelGesture()
+    this.commitText()
     this.page = page
     this.hist = hist
+    if (this.fit === 'free') this.fit = 'page'
+    this.applyView()
     this.render()
+    this.opts.onView?.()
   }
 
-  /** Fit the 16:9 page inside the available area (letterboxed). */
-  refit(): void {
-    const w = this.el.clientWidth
-    const h = this.el.clientHeight
-    if (w < 8 || h < 8) return
-    const k = Math.min(w / PAGE_W, h / PAGE_H)
-    const cssW = Math.floor(PAGE_W * k)
-    const cssH = Math.floor(PAGE_H * k)
-    if (cssW === this.cssW && cssH === this.cssH) return
-    this.cssW = cssW
-    this.cssH = cssH
-    this.scale = cssW / PAGE_W
-    this.frame.style.width = `${cssW}px`
-    this.frame.style.height = `${cssH}px`
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
-    for (const c of [this.base, this.live]) {
-      c.width = Math.round(cssW * dpr)
-      c.height = Math.round(cssH * dpr)
-      c.style.width = `${cssW}px`
-      c.style.height = `${cssH}px`
+  // ---- view (zoom and position) -------------------------------------------
+
+  private pgSize(): { w: number; h: number } {
+    return this.page ? pageSize(this.page) : pageSize({})
+  }
+
+  /** On a graph page zoom and move work on the axes, not on the sheet. */
+  get isPlanePage(): boolean {
+    return !!this.page && isPlane(this.page.bg)
+  }
+
+  private xf(): InkXf {
+    return this.page ? inkXf(this.page) : IDENTITY
+  }
+
+  private fitScale(): number {
+    const { w, h } = this.pgSize()
+    return Math.min(this.cssW / w, this.cssH / h)
+  }
+
+  /** Zoom as a percentage ("fit the whole page" = 100; on graphs the axes scale). */
+  get zoomPercent(): number {
+    if (this.isPlanePage && this.page) {
+      return Math.round((resolvePlane(this.page.bg, this.page.plane).ppu / PPU_DEFAULT) * 100)
     }
+    const f = this.fitScale()
+    return f > 0 ? Math.round((this.s / f) * 100) : 100
+  }
+
+  get fitMode(): FitMode {
+    return this.fit
+  }
+
+  private clampView(): void {
+    const { w, h } = this.pgSize()
+    const cw = w * this.s
+    const ch = h * this.s
+    const M = 48
+    this.tx = cw <= this.cssW ? (this.cssW - cw) / 2 : Math.min(M, Math.max(this.cssW - cw - M, this.tx))
+    this.ty = ch <= this.cssH ? (this.cssH - ch) / 2 : Math.min(M, Math.max(this.cssH - ch - M, this.ty))
+  }
+
+  private applyView(): void {
+    if (this.cssW < 8 || this.cssH < 8) return
+    const { w } = this.pgSize()
+    if (this.opts.viewLocked || this.isPlanePage) this.fit = 'page'
+    if (this.fit === 'page') {
+      this.s = this.fitScale()
+      this.tx = 0
+      this.ty = 0
+    } else if (this.fit === 'width') {
+      this.s = this.cssW / w
+      this.tx = 0
+    }
+    this.clampView()
+    this.placeFrame()
+  }
+
+  private placeFrame(): void {
+    const { w, h } = this.pgSize()
+    this.frame.style.left = `${this.tx}px`
+    this.frame.style.top = `${this.ty}px`
+    this.frame.style.width = `${w * this.s}px`
+    this.frame.style.height = `${h * this.s}px`
+  }
+
+  /** Whole page in view (on a graph: axes back to the start scale and place). */
+  fitPage(): void {
+    if (this.opts.viewLocked) return
+    if (this.isPlanePage && this.page) {
+      const o = this.page.plane
+      if (o) {
+        delete o.ppu
+        delete o.ox
+        delete o.oy
+      }
+      this.planeChanged()
+      return
+    }
+    this.fit = 'page'
+    this.applyView()
     this.render()
+    this.opts.onView?.()
+  }
+
+  fitWidth(): void {
+    if (this.opts.viewLocked || this.isPlanePage) return
+    this.fit = 'width'
+    this.ty = 0
+    this.applyView()
+    this.render()
+    this.opts.onView?.()
+  }
+
+  /** css px (inside this surface) -> page units */
+  private cssToPage(cx: number, cy: number): [number, number] {
+    return [(cx - this.tx) / this.s, (cy - this.ty) / this.s]
+  }
+
+  /** Zoom by a factor around a screen point (default: the middle). */
+  zoomBy(f: number, ax = this.cssW / 2, ay = this.cssH / 2): void {
+    if (this.opts.viewLocked || this.cssW < 8) return
+    if (this.isPlanePage) {
+      this.zoomPlane(f, ax, ay)
+      return
+    }
+    const fs = this.fitScale()
+    const ns = clamp(this.s * f, fs * MIN_ZOOM, fs * MAX_ZOOM)
+    const px = (ax - this.tx) / this.s
+    const py = (ay - this.ty) / this.s
+    this.s = ns
+    this.tx = ax - px * ns
+    this.ty = ay - py * ns
+    this.fit = Math.abs(ns - fs) < 1e-6 ? 'page' : 'free'
+    this.clampView()
+    this.placeFrame()
+    this.scheduleRender()
+    this.opts.onView?.()
+  }
+
+  private zoomPlane(f: number, ax: number, ay: number): void {
+    const pg = this.page
+    if (!pg) return
+    const { w, h } = this.pgSize()
+    const r = resolvePlane(pg.bg, pg.plane)
+    const ppu = clamp(r.ppu * f, PPU_MIN, PPU_MAX)
+    const real = ppu / r.ppu
+    const [px, py] = this.cssToPage(ax, ay)
+    const cx = r.ox * w
+    const cy = r.oy * h
+    const o = pg.plane ?? (pg.plane = {})
+    o.ppu = ppu
+    o.ox = (px - (px - cx) * real) / w
+    o.oy = (py - (py - cy) * real) / h
+    this.planeChanged()
+  }
+
+  panBy(dx: number, dy: number): void {
+    if (this.opts.viewLocked) return
+    if (this.isPlanePage && this.page) {
+      const { w, h } = this.pgSize()
+      const r = resolvePlane(this.page.bg, this.page.plane)
+      const o = this.page.plane ?? (this.page.plane = {})
+      o.ox = r.ox + dx / this.s / w
+      o.oy = r.oy + dy / this.s / h
+      this.planeChanged()
+      return
+    }
+    this.tx += dx
+    this.ty += dy
+    if (this.fit === 'page') this.fit = 'free'
+    this.clampView()
+    this.placeFrame()
+    this.scheduleRender()
+  }
+
+  private scheduleRender(): void {
+    if (this.raf) return
+    this.raf = requestAnimationFrame(() => {
+      this.raf = 0
+      this.render()
+    })
+  }
+
+  private wheel(e: WheelEvent): void {
+    if (this.opts.viewLocked) return
+    const r = this.live.getBoundingClientRect()
+    if (this.isPlanePage) {
+      e.preventDefault()
+      const d = clamp(e.deltaY, -50, 50)
+      this.zoomBy(Math.exp(-d * 0.012), e.clientX - r.left, e.clientY - r.top)
+      return
+    }
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault()
+      const d = clamp(e.deltaY, -50, 50)
+      this.zoomBy(Math.exp(-d * 0.01), e.clientX - r.left, e.clientY - r.top)
+      return
+    }
+    const { w, h } = this.pgSize()
+    if (w * this.s > this.cssW + 1 || h * this.s > this.cssH + 1) {
+      e.preventDefault()
+      this.panBy(e.shiftKey ? -e.deltaY : -e.deltaX, e.shiftKey ? 0 : -e.deltaY)
+    }
+  }
+
+  /** Re-measure the area (window resized, sidebar toggled) and redraw. */
+  refit(): void {
+    const W = this.el.clientWidth
+    const H = this.el.clientHeight
+    if (W < 8 || H < 8) return
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5)
+    if (W !== this.cssW || H !== this.cssH || dpr !== this.dpr) {
+      this.cssW = W
+      this.cssH = H
+      this.dpr = dpr
+      for (const c of [this.base, this.live]) {
+        c.width = Math.round(W * dpr)
+        c.height = Math.round(H * dpr)
+        c.style.width = `${W}px`
+        c.style.height = `${H}px`
+      }
+    }
+    this.applyView()
+    this.render()
+    this.opts.onView?.()
+  }
+
+  /** A page size that exactly fills this area (no empty margins). */
+  screenSize(): { w: number; h: number } | null {
+    const W = this.el.clientWidth
+    const H = this.el.clientHeight
+    if (W < 8 || H < 8) return null
+    return screenPageSize(W, H)
+  }
+
+  /** Give a page the shape of the screen, without an undo step (new pages). */
+  matchScreen(p: Page): void {
+    const z = this.screenSize()
+    if (z && !p.orient) p.size = z
+  }
+
+  /** "Fit to screen": the page takes the shape of the screen area. */
+  fitToScreen(): void {
+    const pg = this.page
+    const z = this.screenSize()
+    if (!pg || !this.hist || !z) return
+    const cur = pg.size
+    if (cur && cur.w === z.w && cur.h === z.h) return
+    this.commitText()
+    this.hist.push({ t: 'size', from: cur ? { ...cur } : undefined, to: z })
+    pg.size = { ...z }
+    delete pg.orient
+    this.fit = 'page'
+    this.applyView()
+    this.changed()
+  }
+
+  // ---- drawing the page ------------------------------------------------------
+
+  private pageCtx(ctx: CanvasRenderingContext2D): void {
+    const k = this.dpr * this.s
+    ctx.setTransform(k, 0, 0, k, this.dpr * this.tx, this.dpr * this.ty)
+  }
+
+  /** Transform for ink: page units plus the graph's own map (identity off graphs). */
+  private inkCtx(ctx: CanvasRenderingContext2D): InkXf {
+    this.pageCtx(ctx)
+    const x = this.xf()
+    if (x !== IDENTITY) {
+      ctx.translate(x.tx, x.ty)
+      ctx.scale(x.k, x.k)
+    }
+    return x
   }
 
   render(): void {
     const ctx = this.baseCtx
-    const k = this.base.width / PAGE_W
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, this.base.width, this.base.height)
-    ctx.setTransform(k, 0, 0, k, 0, 0)
     if (!this.page) return
-    drawBackground(ctx, this.page.bg)
+    const { w, h } = this.pgSize()
+    const bg = this.page.bg
+    if (bg !== 'none') {
+      // soft shadow under the sheet
+      ctx.save()
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.28)'
+      ctx.shadowBlur = 18 * this.dpr
+      ctx.shadowOffsetY = 4 * this.dpr
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(this.tx * this.dpr, this.ty * this.dpr, w * this.s * this.dpr, h * this.s * this.dpr)
+      ctx.restore()
+    }
+    this.pageCtx(ctx)
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(0, 0, w, h)
+    ctx.clip()
+    drawBackground(ctx, bg, w, h, this.page.plane)
+    if (bg !== 'none' && brandOn()) drawBrand(ctx, w, h, isDark(bg))
+    this.inkCtx(ctx)
     drawStrokes(ctx, this.page.strokes)
+    ctx.restore()
   }
 
   // ---- editing -----------------------------------------------------------
 
   undo(): void {
     if (!this.page || !this.hist) return
-    if (this.hist.undo(this.page)) this.changed()
+    this.commitText()
+    if (this.hist.undo(this.page)) this.changedAfterHistory()
   }
 
   redo(): void {
     if (!this.page || !this.hist) return
-    if (this.hist.redo(this.page)) this.changed()
+    this.commitText()
+    if (this.hist.redo(this.page)) this.changedAfterHistory()
+  }
+
+  private changedAfterHistory(): void {
+    this.applyView()
+    this.changed()
   }
 
   clearPage(): void {
     if (!this.page || !this.hist || this.page.strokes.length === 0) return
+    this.commitText()
     const op = makeDelOp(this.page, [...this.page.strokes])
     this.page.strokes = []
     this.hist.push(op)
@@ -162,9 +472,42 @@ export class Surface {
   }
 
   setBackground(bg: Background): void {
-    if (!this.page || !this.hist || this.page.bg === bg) return
-    this.hist.push({ t: 'bg', from: this.page.bg, to: bg })
-    this.page.bg = bg
+    const pg = this.page
+    if (!pg || !this.hist || pg.bg === bg) return
+    this.commitText()
+    const before = inkXf(pg)
+    const from = pg.bg
+    pg.bg = bg
+    const after = inkXf(pg)
+    if (pg.strokes.length > 0 && !sameXf(before, after)) {
+      // ink on a graph lives in coordinates: carry it over so it stays where it is on screen
+      rebaseStrokes(pg.strokes, before, after)
+      this.hist.clear()
+    } else {
+      this.hist.push({ t: 'bg', from, to: bg })
+    }
+    this.fit = 'page'
+    this.applyView()
+    this.changed()
+  }
+
+  setOrientation(o: Orient): void {
+    const pg = this.page
+    if (!pg || !this.hist) return
+    const cur: Orient = pg.orient === 'port' ? 'port' : 'land'
+    if (cur === o && !pg.size) return
+    const op: Op = { t: 'orient', from: cur, to: o }
+    if (pg.size) op.sizeFrom = { ...pg.size }
+    this.hist.push(op)
+    if (o === 'port') pg.orient = 'port'
+    else delete pg.orient
+    delete pg.size
+    this.fit = 'page'
+    this.changedAfterHistory()
+  }
+
+  /** The page's settings (axis names, grid, zoom...) changed. Not an undo step. */
+  planeChanged(): void {
     this.changed()
   }
 
@@ -172,19 +515,42 @@ export class Surface {
     this.render()
     this.opts.onChange()
     this.opts.onHistory()
+    this.opts.onView?.()
   }
 
   // ---- pointer input -----------------------------------------------------
 
-  private toLogical(e: PointerEvent): [number, number] {
+  private cssPoint(e: PointerEvent): [number, number] {
     const r = this.live.getBoundingClientRect()
-    return [((e.clientX - r.left) * PAGE_W) / r.width, ((e.clientY - r.top) * PAGE_H) / r.height]
+    return [e.clientX - r.left, e.clientY - r.top]
+  }
+
+  /** Pointer position in page units. */
+  private toPage(e: PointerEvent): [number, number] {
+    const [cx, cy] = this.cssPoint(e)
+    return this.cssToPage(cx, cy)
+  }
+
+  /** Pointer position in ink units (what strokes are stored in). */
+  private toInk(e: PointerEvent): [number, number] {
+    const [px, py] = this.toPage(e)
+    const x = this.xf()
+    return [(px - x.tx) / x.k, (py - x.ty) / x.k]
+  }
+
+  private inPage(x: number, y: number): boolean {
+    const { w, h } = this.pgSize()
+    return x >= 0 && y >= 0 && x <= w && y <= h
   }
 
   private cancelGesture(): void {
     this.current = null
+    this.shapeDrag = null
+    this.panDrag = null
     this.erasing = null
     this.activeId = null
+    this.gesture = null
+    this.touches.clear()
     this.clearLive()
   }
 
@@ -193,25 +559,141 @@ export class Surface {
     this.liveCtx.clearRect(0, 0, this.live.width, this.live.height)
   }
 
+  private beginPinch(): void {
+    // a stroke that a finger had just started is dropped: it was the first touch of a pinch
+    this.current = null
+    this.shapeDrag = null
+    this.panDrag = null
+    this.erasing = null
+    if (this.activeId !== null) {
+      try {
+        this.live.releasePointerCapture(this.activeId)
+      } catch {
+        /* already released */
+      }
+    }
+    this.activeId = null
+    this.clearLive()
+    const pts = [...this.touches.values()]
+    const [a, b] = pts
+    const r = this.page ? resolvePlane(this.page.bg, this.page.plane) : null
+    this.gesture = {
+      d0: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+      s0: this.s,
+      mx0: (a.x + b.x) / 2,
+      my0: (a.y + b.y) / 2,
+      tx0: this.tx,
+      ty0: this.ty,
+      ppu0: r?.ppu ?? PPU_DEFAULT,
+      ox0: r?.ox ?? 0.5,
+      oy0: r?.oy ?? 0.5,
+    }
+  }
+
+  private pinchMove(): void {
+    const g = this.gesture
+    if (!g) return
+    const [a, b] = [...this.touches.values()]
+    if (!a || !b) return
+    const d = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y))
+    const mx = (a.x + b.x) / 2
+    const my = (a.y + b.y) / 2
+    if (this.isPlanePage && this.page) {
+      const { w, h } = this.pgSize()
+      const ppu = clamp(g.ppu0 * (d / g.d0), PPU_MIN, PPU_MAX)
+      const real = ppu / g.ppu0
+      const [px0, py0] = this.cssToPage(g.mx0, g.my0)
+      const [px, py] = this.cssToPage(mx, my)
+      const o = this.page.plane ?? (this.page.plane = {})
+      o.ppu = ppu
+      o.ox = (px - (px0 - g.ox0 * w) * real) / w
+      o.oy = (py - (py0 - g.oy0 * h) * real) / h
+      this.planeChanged()
+      return
+    }
+    const fs = this.fitScale()
+    const ns = clamp(g.s0 * (d / g.d0), fs * MIN_ZOOM, fs * MAX_ZOOM)
+    const px = (g.mx0 - g.tx0) / g.s0
+    const py = (g.my0 - g.ty0) / g.s0
+    this.s = ns
+    this.tx = mx - px * ns
+    this.ty = my - py * ns
+    this.fit = 'free'
+    this.clampView()
+    this.placeFrame()
+    this.scheduleRender()
+    this.opts.onView?.()
+  }
+
   private down(e: PointerEvent): void {
     if (!this.page || !this.hist) return
     if (e.pointerType === 'pen') this.penSeen = true
-    if (e.pointerType === 'touch' && this.penSeen && !this.opts.allowTouch()) return // palm rejection
-    if (e.pointerType === 'mouse' && e.button !== 0) return
-    if (this.activeId !== null) return // already drawing with another pointer
+    const ts0 = this.opts.getTool()
+
+    if (e.pointerType === 'touch') {
+      const [cx, cy] = this.cssPoint(e)
+      // a palm resting while the stylus writes never starts a gesture
+      const penBusy = this.activeId !== null && this.activeType === 'pen'
+      if (!penBusy && !this.opts.viewLocked) {
+        this.touches.set(e.pointerId, { x: cx, y: cy })
+        if (this.touches.size === 2) {
+          this.live.setPointerCapture(e.pointerId)
+          this.beginPinch()
+          e.preventDefault()
+          return
+        }
+        if (this.touches.size > 2) return
+      }
+      if (this.penSeen && !this.opts.allowTouch() && ts0.tool !== 'hand') return // palm rejection
+    }
+    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return
+    if (this.activeId !== null || this.gesture) return // already busy with another pointer
     e.preventDefault()
+    this.commitText()
     this.opts.onFocus(this)
     this.live.setPointerCapture(e.pointerId)
     this.activeId = e.pointerId
+    this.activeType = e.pointerType
 
-    const ts = this.opts.getTool()
+    const ts = ts0
     const barrelEraser = e.pointerType === 'pen' && (e.buttons & 32) !== 0
-    const tool: Tool = barrelEraser ? 'eraser' : ts.tool
-    const [x, y] = this.toLogical(e)
+    const tool: Tool = barrelEraser ? 'eraser' : e.button === 1 ? 'hand' : ts.tool
+    const [x, y] = this.toInk(e)
+    const [px, py] = this.toPage(e)
+    const k = this.xf().k
 
+    if (tool === 'hand') {
+      if (this.opts.viewLocked) {
+        this.activeId = null
+        return
+      }
+      const [cx, cy] = this.cssPoint(e)
+      const r = resolvePlane(this.page.bg, this.page.plane)
+      this.panDrag = { sx: cx, sy: cy, tx: this.tx, ty: this.ty, ox: r.ox, oy: r.oy }
+      this.el.classList.add('is-panning')
+      return
+    }
     if (tool === 'eraser') {
       this.erasing = { last: [x, y], removed: [], orig: [...this.page.strokes] }
       this.eraseTo(x, y, x, y)
+      return
+    }
+    if (!this.inPage(px, py)) {
+      this.activeId = null
+      return
+    }
+    if (tool === 'text') {
+      this.activeId = null
+      this.beginText(x, y, ts)
+      return
+    }
+    if (tool === 'point') {
+      this.activeId = null
+      this.placePoint(x, y, ts)
+      return
+    }
+    if (tool === 'shape') {
+      this.shapeDrag = { x0: x, y0: y, x1: x, y1: y }
       return
     }
     const p = e.pointerType === 'pen' ? e.pressure || 0.5 : 0.5
@@ -219,7 +701,7 @@ export class Surface {
       id: uid(),
       tool: tool === 'highlighter' ? 'highlighter' : 'pen',
       color: ts.color,
-      size: ts.size,
+      size: ts.size / k,
       pts: [x, y, p],
       pen: e.pointerType === 'pen',
     }
@@ -227,35 +709,84 @@ export class Surface {
   }
 
   private move(e: PointerEvent): void {
+    if (e.pointerType === 'touch' && this.touches.has(e.pointerId)) {
+      const [cx, cy] = this.cssPoint(e)
+      this.touches.set(e.pointerId, { x: cx, y: cy })
+      if (this.gesture) {
+        this.pinchMove()
+        return
+      }
+    }
     if (e.pointerId !== this.activeId) {
       this.hover(e)
+      return
+    }
+    if (this.panDrag) {
+      const [cx, cy] = this.cssPoint(e)
+      const d = this.panDrag
+      if (this.isPlanePage && this.page) {
+        const { w, h } = this.pgSize()
+        const o = this.page.plane ?? (this.page.plane = {})
+        o.ox = d.ox + (cx - d.sx) / this.s / w
+        o.oy = d.oy + (cy - d.sy) / this.s / h
+        this.planeChanged()
+        return
+      }
+      this.tx = d.tx + (cx - d.sx)
+      this.ty = d.ty + (cy - d.sy)
+      if (this.fit === 'page') this.fit = 'free'
+      this.clampView()
+      this.placeFrame()
+      this.scheduleRender()
       return
     }
     const batch = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : []
     const events = batch.length ? batch : [e]
     for (const ev of events) {
-      const [x, y] = this.toLogical(ev)
+      const [x, y] = this.toInk(ev)
       if (this.erasing) {
         const [lx, ly] = this.erasing.last
         this.eraseTo(lx, ly, x, y)
         this.erasing.last = [x, y]
+      } else if (this.shapeDrag) {
+        this.shapeDrag.x1 = x
+        this.shapeDrag.y1 = y
       } else if (this.current) {
         const pts = this.current.pts
         const n = pts.length
-        if (Math.hypot(x - pts[n - 3], y - pts[n - 2]) < 0.8) continue
+        if (Math.hypot(x - pts[n - 3], y - pts[n - 2]) * this.xf().k < 0.8) continue
         pts.push(x, y, e.pointerType === 'pen' ? ev.pressure || 0.5 : 0.5)
       }
     }
     if (this.current) this.drawLive()
+    else if (this.shapeDrag) this.drawShapeLive()
   }
 
   private up(e: PointerEvent): void {
+    if (e.pointerType === 'touch') {
+      this.touches.delete(e.pointerId)
+      if (this.gesture) {
+        if (this.touches.size < 2) this.gesture = null
+        try {
+          this.live.releasePointerCapture(e.pointerId)
+        } catch {
+          /* released */
+        }
+        return
+      }
+    }
     if (e.pointerId !== this.activeId) return
     this.activeId = null
     try {
       this.live.releasePointerCapture(e.pointerId)
     } catch {
       /* already released */
+    }
+    if (this.panDrag) {
+      this.panDrag = null
+      this.el.classList.remove('is-panning')
+      this.opts.onView?.()
+      return
     }
     if (this.erasing) {
       const { removed, orig } = this.erasing
@@ -278,18 +809,54 @@ export class Surface {
       }
       return
     }
+    if (this.shapeDrag) {
+      const d = this.shapeDrag
+      this.shapeDrag = null
+      this.clearLive()
+      if (!this.page || !this.hist || e.type === 'pointercancel') return
+      const k = this.xf().k
+      if (!shapeBigEnough(d.x0 * k, d.y0 * k, d.x1 * k, d.y1 * k)) return
+      const ts = this.opts.getTool()
+      const meta = this.makeShape(ts, d)
+      if (meta.paths.length === 0) return
+      this.commitMany([{ id: uid(), tool: 'pen', color: ts.color, size: ts.size / k, pts: [], pen: false, shape: meta }])
+      return
+    }
     const s = this.current
     this.current = null
     this.clearLive()
     if (!s || !this.page || !this.hist) return
-    this.page.strokes.push(s)
-    this.hist.push({ t: 'add', ss: [s] })
+    this.commitMany([s])
+  }
+
+  private commitMany(ss: Stroke[]): void {
+    if (!this.page || !this.hist) return
+    this.page.strokes.push(...ss)
+    this.hist.push({ t: 'add', ss })
     const ctx = this.baseCtx
-    const k = this.base.width / PAGE_W
-    ctx.setTransform(k, 0, 0, k, 0, 0)
-    drawStroke(ctx, s)
+    const { w, h } = this.pgSize()
+    this.pageCtx(ctx)
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(0, 0, w, h)
+    ctx.clip()
+    this.inkCtx(ctx)
+    for (const s of ss) drawStroke(ctx, s)
+    ctx.restore()
     this.opts.onChange()
     this.opts.onHistory()
+  }
+
+  private makeShape(ts: ToolState, d: { x0: number; y0: number; x1: number; y1: number }): ShapeMeta {
+    const k = this.xf().k
+    const kind = ts.shape
+    const meta: ShapeMeta = {
+      kind,
+      fill: ts.fill,
+      paths: buildShape(kind, { x0: d.x0, y0: d.y0, x1: d.x1, y1: d.y1, size: ts.size / k }),
+    }
+    if (kind === 'hlbox') meta.hl = true
+    return meta
   }
 
   private hover(e: PointerEvent): void {
@@ -299,14 +866,13 @@ export class Surface {
       this.clearLive()
       return
     }
-    const [x, y] = this.toLogical(e)
+    const [x, y] = this.toPage(e)
     this.clearLive()
     const ctx = this.liveCtx
-    const k = this.live.width / PAGE_W
-    ctx.setTransform(k, 0, 0, k, 0, 0)
+    this.pageCtx(ctx)
     ctx.beginPath()
     ctx.arc(x, y, ts.size / 2, 0, Math.PI * 2)
-    ctx.lineWidth = 2 / this.scale
+    ctx.lineWidth = 2 / this.s
     ctx.strokeStyle = '#4f46e5'
     ctx.stroke()
   }
@@ -316,22 +882,188 @@ export class Surface {
     if (!s) return
     this.clearLive()
     const ctx = this.liveCtx
-    const k = this.live.width / PAGE_W
-    ctx.setTransform(k, 0, 0, k, 0, 0)
+    this.inkCtx(ctx)
     ctx.fillStyle = s.color
     if (s.tool === 'highlighter') ctx.globalAlpha = 0.35
     ctx.fill(polygonPath(strokePolygon(s, false)))
     ctx.globalAlpha = 1
   }
 
+  private drawShapeLive(): void {
+    const d = this.shapeDrag
+    if (!d) return
+    this.clearLive()
+    const ts = this.opts.getTool()
+    const ctx = this.liveCtx
+    const k = this.inkCtx(ctx).k
+    drawShape(ctx, ts.color, ts.size / k, this.makeShape(ts, d))
+  }
+
   private eraseTo(x0: number, y0: number, x1: number, y1: number): void {
     if (!this.page || !this.erasing) return
-    const r = this.opts.getTool().size / 2
+    const r = this.opts.getTool().size / 2 / this.xf().k
     const hit = hitAlong(this.page.strokes, x0, y0, x1, y1, r)
     if (hit.length === 0) return
     const ids = new Set(hit.map((h) => h.id))
     this.erasing.removed.push(...hit)
     this.page.strokes = this.page.strokes.filter((s) => !ids.has(s.id))
     this.render()
+  }
+
+  // ---- text labels and points ----------------------------------------------
+
+  /** Open a small text box on the page at ink position (x, y). */
+  private beginText(x: number, y: number, ts: ToolState): void {
+    if (!this.page) return
+    const k = this.xf().k
+    const fs = ts.size / k
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.className = 'surface__text'
+    input.maxLength = 120
+    input.autocomplete = 'off'
+    input.spellcheck = false
+    input.setAttribute('aria-label', 'Type the label, then press Enter')
+    this.editor = { input, x, y, fs, color: ts.color, done: false }
+    this.placeEditor()
+    input.addEventListener('keydown', (ev) => {
+      ev.stopPropagation()
+      if (ev.key === 'Enter') {
+        ev.preventDefault()
+        this.commitText()
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        this.cancelText()
+      }
+    })
+    input.addEventListener('blur', () => this.commitText())
+    this.el.append(input)
+    input.focus()
+  }
+
+  private placeEditor(): void {
+    const ed = this.editor
+    if (!ed) return
+    const x = this.xf()
+    const px = x.tx + x.k * ed.x
+    const py = x.ty + x.k * ed.y
+    const size = Math.max(18, ed.fs * x.k * this.s)
+    const st = ed.input.style
+    st.left = `${this.tx + px * this.s}px`
+    st.top = `${this.ty + py * this.s}px`
+    st.fontSize = `${size}px`
+    st.color = ed.color
+    st.fontFamily = TEXT_FONT
+    st.minWidth = `${Math.max(120, size * 4)}px`
+  }
+
+  /** Put a symbol (θ, π, √...) into the open text box. */
+  insertText(sym: string): void {
+    const ed = this.editor
+    if (!ed) return
+    const inp = ed.input
+    const a = inp.selectionStart ?? inp.value.length
+    const b = inp.selectionEnd ?? a
+    inp.value = inp.value.slice(0, a) + sym + inp.value.slice(b)
+    inp.setSelectionRange(a + sym.length, a + sym.length)
+    inp.focus()
+  }
+
+  get textOpen(): boolean {
+    return this.editor !== null
+  }
+
+  private cancelText(): void {
+    const ed = this.editor
+    if (!ed) return
+    ed.done = true
+    this.editor = null
+    ed.input.remove()
+  }
+
+  commitText(): void {
+    const ed = this.editor
+    if (!ed || ed.done || !this.page || !this.hist) return
+    ed.done = true
+    this.editor = null
+    const text = ed.input.value.replace(/\s+/g, ' ').trim()
+    ed.input.remove()
+    if (!text) return
+    this.commitMany([{ id: uid(), tool: 'pen', color: ed.color, size: 1, pts: [ed.x, ed.y, 0.5], pen: false, text: { s: text, fs: ed.fs } }])
+  }
+
+  /** A dot with its letter (A, B, C...) and, on a graph, its coordinates. */
+  private placePoint(x: number, y: number, ts: ToolState): void {
+    const pg = this.page
+    if (!pg) return
+    const r = resolvePlane(pg.bg, pg.plane)
+    const k = this.xf().k
+    const flat = r.kind !== 'plane3d' && isPlane(pg.bg)
+    const unit = flat ? niceStep(72 / r.ppu) : 1
+    let mx = x
+    let my = y
+    let cx = 0
+    let cy = 0
+    if (flat) {
+      cx = x / PPU_DEFAULT
+      cy = -y / PPU_DEFAULT
+      if (pg.plane?.snap !== false) {
+        cx = Math.round(cx / unit) * unit
+        cy = Math.round(cy / unit) * unit
+        mx = cx * PPU_DEFAULT
+        my = -cy * PPU_DEFAULT
+      }
+    }
+    const used = new Set<string>()
+    for (const s of pg.strokes) {
+      const m = s.point && /^pt-([A-Z]+\d*)-/.exec(s.point)
+      if (m) used.add(m[1])
+    }
+    let letter = ''
+    for (let n = 0; n < 260 && !letter; n++) {
+      const cand = String.fromCharCode(65 + (n % 26)) + (n >= 26 ? String(Math.floor(n / 26)) : '')
+      if (!used.has(cand)) letter = cand
+    }
+    const group = `pt-${letter}-${uid()}`
+    const rad = Math.max(6, ts.size * 1.4) / k
+    const dot: Stroke = {
+      id: uid(),
+      tool: 'pen',
+      color: ts.color,
+      size: 2 / k,
+      pts: [],
+      pen: false,
+      point: group,
+      shape: { kind: 'dot', fill: false, solid: true, paths: buildShape('dot', { x0: mx - rad, y0: my - rad, x1: mx + rad, y1: my + rad, size: 2 }) },
+    }
+    const out: Stroke[] = [dot]
+    let label = ''
+    if (ts.pointLabel) label = letter
+    if (ts.pointCoords && flat) {
+      const step = pg.plane?.snap === false ? unit / 10 : unit
+      const a = fmtNum(cx, step)
+      const b = fmtNum(cy, step)
+      const co = r.kind === 'argand' ? `${a}${cy < 0 ? '-' : '+'}${fmtNum(Math.abs(cy), step)}i` : `${a}, ${b}`
+      label += `(${co})`
+    }
+    if (label) {
+      const fs = 30 / k
+      out.push({
+        id: uid(),
+        tool: 'pen',
+        color: ts.color,
+        size: 1,
+        pts: [mx + rad + 6 / k, my - rad - fs * 1.15, 0.5],
+        pen: false,
+        point: group,
+        text: { s: label, fs },
+      })
+    }
+    this.commitMany(out)
+  }
+
+  /** Width of a label in page-less units (kept here so tests and the PDF agree). */
+  static labelWidth(text: string, fs: number): number {
+    return textWidth(text, fs)
   }
 }

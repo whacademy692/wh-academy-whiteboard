@@ -1,10 +1,12 @@
-import type { Background, Page, Stroke } from './types'
+import type { Background, Orient, Page, Stroke } from './types'
 
 /** One undoable change to a page. */
 export type Op =
   | { t: 'add'; ss: Stroke[] }
   | { t: 'del'; ss: Stroke[]; at: number[] }
   | { t: 'bg'; from: Background; to: Background }
+  | { t: 'orient'; from: Orient; to: Orient; sizeFrom?: { w: number; h: number } }
+  | { t: 'size'; from: { w: number; h: number } | undefined; to: { w: number; h: number } | undefined }
 
 /** Apply an op to a page (redo direction). */
 export function applyOp(page: Page, op: Op): void {
@@ -20,7 +22,24 @@ export function applyOp(page: Page, op: Op): void {
     case 'bg':
       page.bg = op.to
       break
+    case 'orient':
+      setOrient(page, op.to)
+      delete page.size
+      break
+    case 'size':
+      setSize(page, op.to)
+      break
   }
+}
+
+function setSize(page: Page, z: { w: number; h: number } | undefined): void {
+  if (z) page.size = { w: z.w, h: z.h }
+  else delete page.size
+}
+
+function setOrient(page: Page, o: Orient): void {
+  if (o === 'port') page.orient = 'port'
+  else delete page.orient
 }
 
 /** Undo an op (inverse direction). */
@@ -38,6 +57,13 @@ export function revertOp(page: Page, op: Op): void {
     case 'bg':
       page.bg = op.from
       break
+    case 'orient':
+      setOrient(page, op.from)
+      if (op.sizeFrom) page.size = { ...op.sizeFrom }
+      break
+    case 'size':
+      setSize(page, op.from)
+      break
   }
 }
 
@@ -47,6 +73,12 @@ const LIMIT = 400
 export class History {
   private undos: Op[] = []
   private redos: Op[] = []
+
+  /** Forget everything (the page was changed in a way that cannot be undone). */
+  clear(): void {
+    this.undos = []
+    this.redos = []
+  }
 
   push(op: Op): void {
     this.undos.push(op)
