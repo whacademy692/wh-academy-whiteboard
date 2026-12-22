@@ -13,8 +13,8 @@ Built for a tablet + stylus; also works with mouse and touch.
 ## Where it runs
 Built with Vite (`base: './'`) and deployed as the folder `board/` INSIDE the `wha-admin` repo, so it has the same
 address as the teacher and admin panels (admin.whacademypk.com/board/). The panels show it in a same-address iframe:
-- Teacher panel: tabs "Exercise" (`board/?mode=exercise`) and "Whiteboard" (`board/`)
-- Admin panel: "Exercise" and "Whiteboard"
+- Teacher panel: tab "Whiteboard" (`board/`); the "Exercise" tab is a launcher for the native pen (see Exercise mode)
+- Admin panel: "Whiteboard" (same); "Exercise" = same launcher
 Host script: `assets/js/board-tab.js` in wha-admin. Left menu entries come from `assets/js/staff-shell.js` (TEACHER_NAV).
 
 ## Code map
@@ -32,22 +32,11 @@ Host script: `assets/js/board-tab.js` in wha-admin. Left menu entries come from 
 - `src/ui/app.ts` toolbar, collapsible sidebar, side window (Notes / Blank), board list, export-and-delete
 - `public/frame-test.html` run once to check that site pages can be framed
 
-## Exercise mode
-The real Exercise Solutions page is framed; a transparent ink layer sits on top.
-"Scroll mode" lets the page scroll/click; "Pen mode" locks the page and draws.
-Ink belongs to a SCREEN (page of the board), not to the page content: use "New screen" after scrolling.
-The PDF of a screen has the ink and a caption with the site address (pixels of a framed page cannot be copied).
-
-## Phase 2 (2026-12-21)
-- Graph pages zoom like GeoGebra: the wheel / pinch / +- change the SCALE of the axes (grid and numbers are redrawn, ink keeps its coordinates), Move pans the origin, "Reset" returns to the start view. Scale 2..8000 px per unit.
-- "Fit to screen" makes the page exactly the shape of the work area (no empty margins); new boards/pages start that way. Landscape/Portrait still available.
-- Tools: Pen, Marker (yellow/green/pink/orange/blue/red presets, translucent), Eraser, Shapes, Text (symbols θ π √ ° ...), Point (A, B, C... with (x, y) or a+bi and grid snap), Move. 60+ colours and a free colour picker.
-- Points are two strokes sharing `point` id (dot + label): erased together, one undo step.
-- Graph pages: changing background with ink on it rebases the ink (kept in place) and clears undo history.
-- PDF: ink transformed with the same map, text drawn as sharp images (so Greek letters work).
-- Security: board only frames whacademypk.com, never reads tokens/sessionStorage, no network calls, no innerHTML, referrer off.
-
-## Next (Rehan's order: grow gradually)
-1. Per-question memory: site page posts its hash/scroll to the board (small bridge script in games/).
-2. Page picker for other site pages (notes, dashboard tabs), notes bridge for the 116 notes pages.
-3. Ruler, protractor, compass, shapes, text, laser pointer. Snapshot/recording of the shared tab.
+## Exercise mode (CHANGED 2026-12-22: now a native pen, no iframe)
+The Exercise tab of the teacher and admin panels no longer frames the Exercise page. It shows a launcher card with a
+button that opens the REAL student page `games/exercise-solutions.html?pen=1` in a new tab, where a native pen overlay
+(`ex-pen.js` + `ex-pen.css`) draws on top of the page.
+- The pen files are DEPLOYED in the main site repo `whacademy-` (games/assets/js/ex-pen.js, games/assets/css/pages/ex-pen.css),
+  because the page's CSP only allows its own scripts. A reference copy is kept here in `exercise-pen/`. Edit here, then copy to the site repo.
+- Details, storage keys and tests: `docs/EXERCISE-PEN.md`.
+- The board app's own `?mode=exercise` code is not used by the panels any more; it is left as is.
