@@ -26,6 +26,7 @@ with sync_playwright() as pw:
     br = pw.chromium.launch(executable_path='/usr/bin/google-chrome', args=['--no-sandbox'])
     for (w, h) in [(1024, 768), (1280, 800), (390, 800)]:
         ctx = br.new_context(viewport={'width': w, 'height': h}, accept_downloads=True, has_touch=True)
+        ctx.route('https://fonts.googleapis.com/**', lambda r: r.fulfill(status=200, content_type='text/css', body=''))
         page = ctx.new_page()
         if w != 390:
             ctx.add_init_script("try{localStorage.setItem('whb:sidebar','open')}catch(e){}")
@@ -36,7 +37,7 @@ with sync_playwright() as pw:
         page.goto(BASE); page.wait_for_selector('.main .surface__live')
         page.wait_for_timeout(500)
         check(f'[{w}] loads, no console errors', not errs, errs)
-        ext = [u for u in reqs if not u.startswith(BASE) and not u.startswith('data:') and not u.startswith('blob:')]
+        ext = [u for u in reqs if not u.startswith(BASE) and not u.startswith('https://fonts.g') and not u.startswith('data:') and not u.startswith('blob:')]
         check(f'[{w}] no external requests', not ext, ext)
         b = surf_box(page)
         check(f'[{w}] surface visible', b and b['width'] > 200, b)
@@ -85,6 +86,7 @@ with sync_playwright() as pw:
             check('finger draws when enabled', strokes(page)[0]['pages'][0] == 4, strokes(page))
             # eraser
             page.get_by_role('button', name='Eraser').click()
+            page.get_by_role('button', name='Whole', exact=True).click()
             page.mouse.move(x0 - 10, y0 + 5); page.mouse.down(); page.mouse.move(x0 + 170, y0 + 20, steps=10); page.mouse.up()
             page.wait_for_timeout(800)
             n_after = strokes(page)[0]['pages'][0]
@@ -152,6 +154,7 @@ with sync_playwright() as pw:
 
     # default sidebar state on a 1024 tablet: collapsed rail so the board gets the room
     ctx = br.new_context(viewport={'width': 1024, 'height': 768})
+    ctx.route('https://fonts.googleapis.com/**', lambda r: r.fulfill(status=200, content_type='text/css', body=''))
     page = ctx.new_page(); page.goto(BASE); page.wait_for_selector('.main .surface__live')
     wside = page.locator('aside.side').bounding_box()['width']
     check('[1024] sidebar starts collapsed', wside < 100, wside)
@@ -161,6 +164,7 @@ with sync_playwright() as pw:
 
     # exercise mode
     ctx = br.new_context(viewport={'width': 1024, 'height': 768}, has_touch=True)
+    ctx.route('https://fonts.googleapis.com/**', lambda r: r.fulfill(status=200, content_type='text/css', body=''))
     page = ctx.new_page()
     errs = []
     reqs = []
@@ -193,9 +197,9 @@ with sync_playwright() as pw:
     page2.goto(BASE + '?mode=exercise&src=https://evil.example.com/x'); page2.wait_for_selector('iframe.site')
     src = page2.get_attribute('iframe.site', 'src')
     check('exercise: foreign src refused', src.startswith('https://whacademypk.com/'), src)
-    page.get_by_role('button', name='Hide bar').click()
-    check('exercise: bar can be hidden', page.locator('.bar').is_hidden() and page.get_by_role('button', name='Tools').is_visible())
-    page.get_by_role('button', name='Tools').click()
+    page.get_by_role('button', name='Icon', exact=True).click()
+    check('exercise: bar can be hidden', page.locator('.bar').is_hidden() and page.get_by_role('button', name='Open the full toolbar').is_visible())
+    page.get_by_role('button', name='Open the full toolbar').click()
     check('exercise: bar comes back', page.locator('.bar').is_visible())
     check('exercise: no page errors', not errs, errs)
     ctx.close(); br.close()

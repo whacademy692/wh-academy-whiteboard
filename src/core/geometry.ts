@@ -1,4 +1,5 @@
 import { getStroke } from 'perfect-freehand'
+import { fontCss, type FontStyle } from './fonts'
 import type { Stroke } from './types'
 
 /** Smooth outline polygon of a stroke (perfect-freehand), in logical px. */
@@ -23,7 +24,7 @@ export function strokePolygon(s: Stroke, last = true): number[][] {
 
 let measureCtx: CanvasRenderingContext2D | null | undefined
 /** Width of a label in its own units (a real measurement in the browser, an estimate elsewhere). */
-export function textWidth(text: string, fs: number): number {
+export function textWidth(text: string, fs: number, font: FontStyle = {}): number {
   if (measureCtx === undefined) {
     try {
       measureCtx = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null
@@ -32,7 +33,7 @@ export function textWidth(text: string, fs: number): number {
     }
   }
   if (measureCtx) {
-    measureCtx.font = `600 ${fs}px system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif`
+    measureCtx.font = fontCss(font, fs)
     const w = measureCtx.measureText(text).width
     if (w > 0) return w
   }
@@ -52,7 +53,7 @@ export function strokeBounds(s: Stroke): { x0: number; y0: number; x1: number; y
   }
   if (s.text) {
     add(s.pts[0], s.pts[1])
-    add(s.pts[0] + textWidth(s.text.s, s.text.fs), s.pts[1] + s.text.fs * 1.25)
+    add(s.pts[0] + textWidth(s.text.s, s.text.fs, s.text), s.pts[1] + s.text.fs * 1.25)
     return { x0, y0, x1, y1 }
   }
   if (s.shape) {

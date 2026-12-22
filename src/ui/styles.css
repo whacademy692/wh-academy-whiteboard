@@ -300,3 +300,50 @@ body {
 .cgrid { display: flex; flex-wrap: wrap; gap: 8px; }
 .cgrid .swatch { width: 40px; height: 40px; }
 .colorin { width: 64px; height: var(--tap); padding: 2px; border: 2px solid var(--line); border-radius: 12px; background: #fff; cursor: pointer; }
+
+/* ---- toolbar docked bottom / left / right ---- */
+.col { position: relative; }
+.col.dock-bottom { flex-direction: column-reverse; }
+.dock-bottom .bar { border-bottom: 0; border-top: 2px solid var(--line); }
+.dock-bottom .tray { top: auto; bottom: 100%; }
+.col.dock-left { flex-direction: row; }
+.col.dock-right { flex-direction: row-reverse; }
+.dock-left .bar, .dock-right .bar { flex-direction: column; flex-wrap: nowrap; align-items: stretch; width: 108px; flex: none; min-height: 0; overflow-y: auto; gap: 4px; padding: 6px; border-bottom: 0; }
+.dock-left .bar { border-right: 2px solid var(--line); }
+.dock-right .bar { border-left: 2px solid var(--line); }
+.dock-left .bar[hidden], .dock-right .bar[hidden] { display: none; }
+.dock-left .bar .grp, .dock-right .bar .grp { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 4px; }
+.dock-left .bar .btn, .dock-right .bar .btn { flex: none; min-height: 42px; padding: 0 4px; }
+.bar .swatch { flex: none; }
+.dock-left .bar .swatch, .dock-right .bar .swatch { align-self: center; }
+.fly { position: absolute; top: 0; z-index: 9; width: min(440px, calc(100% - 116px)); max-height: 100%; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 10px; background: var(--panel); border: 2px solid var(--brand); border-radius: 14px; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.3); }
+.fly[hidden] { display: none; }
+.dock-left .fly { left: 112px; }
+.dock-right .fly { right: 112px; }
+.fly .tray { position: static; max-height: none; box-shadow: none; padding: 0; border: 0; overflow: visible; }
+.fly .subbar { position: static; flex: none; max-height: none; box-shadow: none; padding: 0; border: 0; }
+.btn--back { border-color: var(--brand); color: var(--brand); font-weight: 800; }
+.btn--fb { font-weight: 900; }
+.btn--fi { font-style: italic; }
+.btn--fu { text-decoration: underline; }
+
+/* ---- small icon with a thin strip of quick choices ---- */
+.mini { position: absolute; top: 8px; left: 8px; z-index: 7; display: flex; flex-direction: column; align-items: center; gap: 4px; max-height: calc(100% - 16px); }
+.mini[hidden] { display: none; }
+.mini__main { flex: none; display: grid; place-items: center; width: 52px; height: 52px; padding: 0; border-radius: 50%; border: 3px solid var(--brand); background: #fff; cursor: pointer; touch-action: none; box-shadow: 0 3px 12px rgba(15, 23, 42, 0.35); }
+.mini__main img { border-radius: 50%; pointer-events: none; }
+.mini__strip { display: flex; flex-direction: column; align-items: center; gap: 4px; min-height: 0; overflow-y: auto; padding: 5px; background: rgba(255, 255, 255, 0.96); border: 2px solid var(--line); border-radius: 14px; box-shadow: 0 3px 12px rgba(15, 23, 42, 0.25); scrollbar-width: thin; }
+.mini__b { flex: none; display: grid; place-items: center; width: 40px; height: 38px; padding: 0; font: 700 20px/1 system-ui, sans-serif; color: var(--ink); background: #fff; border: 2px solid var(--line); border-radius: 10px; cursor: pointer; }
+.mini__b.is-on { background: var(--brand-soft); border-color: var(--brand); color: var(--brand); }
+.mini__strip .swatch { flex: none; width: 30px; height: 30px; }
+
+/* ---- 3D objects panel ---- */
+.panel3d { position: absolute; top: 10px; right: 10px; z-index: 5; width: min(330px, calc(100% - 20px)); max-height: calc(100% - 20px); overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 8px; background: rgba(255, 255, 255, 0.96); border: 2px solid var(--line); border-radius: 14px; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.25); }
+.panel3d[hidden] { display: none; }
+.panel3d > * { flex: none; }
+.row3d { display: flex; align-items: center; gap: 6px; }
+.row3d--wrap { flex-wrap: wrap; }
+.row3d .swatch { flex: none; width: 30px; height: 30px; }
+.in3d { flex: 1; min-width: 0; min-height: var(--tap); padding: 0 10px; font: inherit; border: 2px solid var(--line); border-radius: 12px; }
+.src3d { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.err3d { margin: 0; color: var(--danger); font-weight: 700; }

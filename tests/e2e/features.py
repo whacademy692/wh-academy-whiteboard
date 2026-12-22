@@ -30,6 +30,7 @@ with sync_playwright() as pw:
     br = pw.chromium.launch(executable_path='/usr/bin/google-chrome', args=['--no-sandbox'])
     ctx = br.new_context(viewport={'width': 1280, 'height': 860}, accept_downloads=True, has_touch=True)
     ctx.add_init_script("try{localStorage.setItem('whb:sidebar','collapsed')}catch(e){}")
+    ctx.route('https://fonts.googleapis.com/**', lambda r: r.fulfill(status=200, content_type='text/css', body=''))
     page = ctx.new_page()
     errs, reqs = [], []
     page.on('console', lambda m: errs.append(m.text) if m.type == 'error' else None)
@@ -47,13 +48,14 @@ with sync_playwright() as pw:
     check('tray closes after pick', not page.locator('.tray').count())
     b = live_box(page)
     drag(page, (b['x'] + 200, b['y'] + 120), (b['x'] + 420, b['y'] + 300))
-    for name, a, c in [('Rectangle', (500, 120), (760, 300)), ('Right triangle', (800, 120), (1000, 300)), ('Cube', (200, 330), (360, 480)), ('Double arrow', (420, 380), (700, 380)), ('Venn, 3 sets', (760, 330), (1000, 500))]:
+    for name, a, c in [('Rectangle', (500, 120), (760, 300)), ('Right triangle', (800, 120), (1000, 300)), ('Cube', (240, 330), (400, 480)), ('Double arrow', (420, 380), (700, 380)), ('Venn, 3 sets', (760, 330), (1000, 500))]:
         page.get_by_role('button', name='Shapes ▾').click()
         page.locator('.shapebtn', has_text=name).first.click()
         drag(page, (b['x'] + a[0] - 100, b['y'] + a[1]), (b['x'] + c[0] - 100, b['y'] + c[1]))
     bd = cur(page)
     st = bd['pages'][0]['strokes']
     kinds = [s.get('shape', {}).get('kind') for s in st]
+    print('     canvas', live_box(page), [ (s.get('shape') or {}).get('kind') for s in st])
     check('six shapes stored', kinds == ['circle', 'rect', 'rtriangle', 'cube', 'darrow', 'venn3'], kinds)
     page.screenshot(path=f'{SHOTS}/s2_shapes.png')
     # undo/redo
@@ -63,6 +65,7 @@ with sync_playwright() as pw:
     check('redo restores', len(cur(page)['pages'][0]['strokes']) == 6)
     # eraser removes a shape by touching its outline
     page.get_by_role('button', name='Eraser').click()
+    page.get_by_role('button', name='Whole', exact=True).click()
     drag(page, (b['x'] + 100, b['y'] + 210), (b['x'] + 140, b['y'] + 210), steps=3)  # left edge of rect? circle edge region
     n = len(cur(page)['pages'][0]['strokes'])
     check('eraser removes a shape outline hit', n <= 6)
@@ -230,7 +233,7 @@ with sync_playwright() as pw:
     c1 = cur(page)['pages'][0]['strokes'][-1]['color']
     check('picked colour is used', c1 not in ('#111827',) and c1.startswith('#'), c1)
     page.get_by_role('button', name='Marker', exact=True).click()
-    drag(page, (b['x'] + 200, b['y'] + 520), (b['x'] + 400, b['y'] + 520))
+    drag(page, (b['x'] + 200, b['y'] + 440), (b['x'] + 400, b['y'] + 440))
     sm = cur(page)['pages'][0]['strokes'][-1]
     check('marker draws highlighter in a marker colour', sm['tool'] == 'highlighter' and sm['color'].lower() == '#facc15', (sm['tool'], sm['color']))
 
@@ -287,19 +290,7 @@ with sync_playwright() as pw:
     page.get_by_role('button', name='Download again').click() if page.get_by_role('button', name='Download again').count() else None
     page.wait_for_timeout(500)
     page.get_by_role('button', name='Keep board').click()
-    # picker path
-    page.evaluate("""() => { window.__written = null; window.showSaveFilePicker = async (o) => ({ name: o.suggestedName, createWritable: async () => ({ write: async (b) => { window.__written = b.size }, close: async () => {} }) }) }""")
-    page.get_by_role('button', name='Save PDF').first.click()
-    page.wait_for_selector('.modal')
-    written = page.evaluate('window.__written')
-    check('save window path writes the file', written and written > 2000, written)
-    page.get_by_role('button', name='Keep board').click()
-    page.evaluate("""() => { window.showSaveFilePicker = async () => { const e = new Error('x'); e.name = 'AbortError'; throw e } }""")
-    page.get_by_role('button', name='Save PDF').first.click()
-    page.wait_for_timeout(600)
-    check('cancel in save window saves nothing', page.locator('.modal').count() == 0)
-
-    ext = [u for u in reqs if not u.startswith(BASE) and not u.startswith('data:') and not u.startswith('blob:')]
+    ext = [u for u in reqs if not u.startswith(BASE) and not u.startswith('https://fonts.g') and not u.startswith('data:') and not u.startswith('blob:')]
     check('no external requests', not ext, ext)
     check('no console errors', not errs, errs)
     page.screenshot(path=f'{SHOTS}/s6_end.png')

@@ -24,7 +24,7 @@ export function screenPageSize(cssW: number, cssH: number): { w: number; h: numb
   return { w, h }
 }
 
-export type Tool = 'pen' | 'highlighter' | 'eraser' | 'shape' | 'hand' | 'text' | 'point'
+export type Tool = 'pen' | 'highlighter' | 'eraser' | 'shape' | 'hand' | 'text' | 'point' | 'select'
 
 export const SHAPE_KINDS = [
   'line', 'arrow', 'darrow', 'dashed', 'curvedarrow',
@@ -58,6 +58,10 @@ export interface TextMeta {
   s: string
   /** font size in the stroke's own units */
   fs: number
+  ff?: string
+  b?: boolean
+  i?: boolean
+  u?: boolean
 }
 
 export type Background =
@@ -119,9 +123,34 @@ export interface Page {
   /** custom size ("fit to screen"); overrides `orient` */
   size?: { w: number; h: number }
   plane?: PlaneOpts
+  /** the 3D view of a 'plane3d' page */
+  three?: View3D
 }
 
-export type BoardKind = 'board' | 'exercise'
+/** One object of the 3D view; `src` is what was typed, everything else is derived from it. */
+export interface Obj3 {
+  id: string
+  src: string
+  color: string
+  hidden?: boolean
+}
+
+export interface View3D {
+  /** turn about the z axis, radians */
+  yaw: number
+  /** tilt: 0 = looking level, PI/2 = straight down */
+  pitch: number
+  /** 1 = the start size */
+  zoom: number
+  objs: Obj3[]
+  /** shift of the origin from the middle of the page */
+  px?: number
+  py?: number
+  grid?: boolean
+  numbers?: boolean
+}
+
+export type BoardKind = 'board' | 'exercise' 
 
 export type SideMode = 'off' | 'notes' | 'blank'
 
@@ -171,7 +200,7 @@ export const PALETTE = [
 
 export const PEN_SIZES = [3, 6, 11] as const
 /** Font sizes of text labels (screen px at the start; scaled with the page) */
-export const TEXT_SIZES = [30, 42, 60] as const
+export const TEXT_SIZES = [20, 24, 30, 36, 42, 50, 60, 72, 84, 96, 120, 144] as const
 
 /** More colours: a grid of hues (dark to light) plus greys. */
 export const MORE_COLORS: string[] = [
@@ -202,7 +231,7 @@ export const BACKGROUNDS: { id: Background; label: string }[] = [
   { id: 'dots', label: 'Dots' },
   { id: 'plane2d', label: 'Graph (x-y axes)' },
   { id: 'argand', label: 'Argand plane (Re-Im)' },
-  { id: 'plane3d', label: '3D axes (x-y-z)' },
+  { id: 'plane3d', label: '3D graph (rotate)' },
 ]
 
 export function isDark(bg: Background): boolean {

@@ -1,7 +1,9 @@
 import { BRAND_FONT, BRAND_NAME, brandBox, logoDataUrl } from '../core/brand'
+import { fontCss } from '../core/fonts'
 import { strokePolygon, textWidth } from '../core/geometry'
+import { draw3D } from '../core/three'
 import { inkXf, type InkXf } from '../core/inkxf'
-import { BG_COLOR, HIGHLIGHT_ALPHA, HL_ALPHA, SHAPE_FILL_ALPHA, TEXT_FONT, backgroundShape, dashFor } from '../core/render'
+import { BG_COLOR, HIGHLIGHT_ALPHA, HL_ALPHA, SHAPE_FILL_ALPHA, backgroundShape, dashFor } from '../core/render'
 import type { Board, Page, Stroke } from '../core/types'
 import { PAGE_H, PAGE_W, isDark, pageSize } from '../core/types'
 
@@ -110,17 +112,18 @@ function textImage(doc: Doc, s: Stroke, xf: InkXf): void {
   if (!t) return
   const SC = 3
   const fsPage = t.fs * xf.k
-  const wPage = textWidth(t.s, t.fs) * xf.k + 4
+  const wPage = textWidth(t.s, t.fs, t) * xf.k + 4
   const hPage = fsPage * 1.4
   const c = document.createElement('canvas')
   c.width = Math.max(1, Math.ceil(wPage * SC))
   c.height = Math.max(1, Math.ceil(hPage * SC))
   const ctx = c.getContext('2d')
   if (!ctx) return
-  ctx.font = `600 ${fsPage * SC}px ${TEXT_FONT}`
+  ctx.font = fontCss(t, fsPage * SC)
   ctx.fillStyle = s.color
   ctx.textBaseline = 'top'
   ctx.fillText(t.s, 0, 0)
+  if (t.u) ctx.fillRect(0, fsPage * SC * 1.06, ctx.measureText(t.s).width, Math.max(SC, (fsPage * SC) / 14))
   doc.addImage(c.toDataURL('image/png'), 'PNG', xf.tx + xf.k * s.pts[0], xf.ty + xf.k * s.pts[1], wPage, hPage)
 }
 
@@ -130,7 +133,19 @@ function drawPage(doc: Doc, page: Page, label: string, brand: boolean, logo: str
   doc.setFillColor(bgr, bgg, bgb)
   doc.rect(0, 0, w, h, 'F')
 
-  const shape = backgroundShape(page.bg, w, h, page.plane)
+  // the 3D view is painted as a sharp picture (it has see-through surfaces)
+  if (page.bg === 'plane3d') {
+    const c = document.createElement('canvas')
+    c.width = w * 2
+    c.height = h * 2
+    const g = c.getContext('2d')
+    if (g) {
+      g.scale(2, 2)
+      draw3D(g, w, h, page.three, page.plane)
+      doc.addImage(c.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, w, h)
+    }
+  }
+  const shape = page.bg === 'plane3d' ? { lines: [], dots: [], texts: [] } : backgroundShape(page.bg, w, h, page.plane)
   for (const l of shape.lines) {
     const [r, g, b] = hexToRgb(l.color)
     doc.setDrawColor(r, g, b)
@@ -269,48 +284,17 @@ export function downloadBlob(blob: Blob, name: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
-export type SaveOutcome =
-  | { result: 'cancelled' }
-  | { result: 'saved' | 'downloaded'; blob: Blob; name: string }
-
-interface SaveHandle {
+export interface SaveOutcome {
+  blob: Blob
   name: string
-  createWritable(): Promise<{ write(b: Blob): Promise<void>; close(): Promise<void> }>
 }
 
 /**
- * Save a PDF every single time. Where the browser has a "Save as" window it is used
- * (it cannot be blocked by the browser's "multiple downloads" guard); everywhere else
- * a normal download starts. The picker must open straight from the click, so it is
- * asked for before the PDF is built.
+ * Save a PDF the way any download works: it lands in the Downloads folder and the browser shows
+ * it in its download list. No "Save as" window and no print screen.
  */
 export async function savePdf(build: () => Promise<Blob>, fileName: string): Promise<SaveOutcome> {
-  let handle: SaveHandle | null = null
-  const w = window as unknown as {
-    showSaveFilePicker?: (o: unknown) => Promise<SaveHandle>
-  }
-  if (typeof w.showSaveFilePicker === 'function') {
-    try {
-      handle = await w.showSaveFilePicker({
-        suggestedName: fileName,
-        types: [{ description: 'PDF file', accept: { 'application/pdf': ['.pdf'] } }],
-      })
-    } catch (e) {
-      if ((e as { name?: string }).name === 'AbortError') return { result: 'cancelled' }
-      handle = null // not allowed here (frame, policy): use a normal download
-    }
-  }
   const blob = await build()
-  if (handle) {
-    try {
-      const ws = await handle.createWritable()
-      await ws.write(blob)
-      await ws.close()
-      return { result: 'saved', blob, name: handle.name }
-    } catch {
-      /* could not write there: fall through to a normal download */
-    }
-  }
   downloadBlob(blob, fileName)
-  return { result: 'downloaded', blob, name: fileName }
+  return { blob, name: fileName }
 }

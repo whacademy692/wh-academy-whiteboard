@@ -1,8 +1,11 @@
-import { hitAlong, strokePolygon, textWidth } from './geometry'
+import { boundsOf, copyStrokes, rubStroke, transformStroke } from './edit'
+import { fontCss, type FontStyle } from './fonts'
+import { hitAlong, strokeHit, strokePolygon, textWidth } from './geometry'
+import { defaultView } from './three'
 import { History, makeDelOp, type Op } from './history'
 import { IDENTITY, inkXf, rebaseStrokes, sameXf, type InkXf } from './inkxf'
 import { PPU_DEFAULT, PPU_MAX, PPU_MIN, fmtNum, niceStep, resolvePlane } from './plane'
-import { TEXT_FONT, drawBackground, drawShape, drawStroke, drawStrokes, polygonPath } from './render'
+import { drawBackground, drawShape, drawStroke, drawStrokes, polygonPath } from './render'
 import { buildShape, shapeBigEnough } from './shapes'
 import { brandOn } from './brandstate'
 import { drawBrand } from './brand'
@@ -19,6 +22,10 @@ export interface ToolState {
   /** point tool: write the letter (A, B, C...) and/or the coordinates next to the point */
   pointLabel: boolean
   pointCoords: boolean
+  /** eraser: rub out only the part under it (else the whole item) */
+  rub: boolean
+  /** style of new text labels */
+  font: FontStyle
 }
 
 export type FitMode = 'page' | 'width' | 'free'
@@ -32,6 +39,8 @@ export interface SurfaceOptions {
   /** this surface was touched: it becomes the target of undo/redo/clear */
   onFocus(s: Surface): void
   onHistory(): void
+  /** the selection of the select tool changed */
+  onSelect?(): void
   /** the zoom or position changed */
   onView?(): void
   /** this surface never zooms (exercise screens, side window): always fits the page */
@@ -42,6 +51,22 @@ const MIN_ZOOM = 0.4
 const MAX_ZOOM = 8
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+
+/** Copy and paste work across pages and boards while the board is open. */
+let clipboard: Stroke[] = []
+let pasteShift = 0
+
+interface SelDrag {
+  mode: 'move' | 'scale' | 'box'
+  x0: number
+  y0: number
+  x: number
+  y: number
+  before: Stroke[]
+  picked: Stroke[]
+  ax: number
+  ay: number
+}
 
 /**
  * One drawing page on screen. Two canvases fill the area: one with the background and
@@ -63,6 +88,9 @@ export class Surface {
   private penSeen = false
   private activeId: number | null = null
   private activeType = ''
+  private sel = new Set<string>()
+  private selDrag: SelDrag | null = null
+  private orbit: { sx: number; sy: number; yaw: number; pitch: number; px: number; py: number; pan: boolean } | null = null
   private current: Stroke | null = null
   private shapeDrag: { x0: number; y0: number; x1: number; y1: number } | null = null
   private panDrag: { sx: number; sy: number; tx: number; ty: number; ox: number; oy: number } | null = null
@@ -79,7 +107,7 @@ export class Surface {
     ox0: number
     oy0: number
   } | null = null
-  private editor: { input: HTMLInputElement; x: number; y: number; fs: number; color: string; done: boolean } | null = null
+  private editor: { input: HTMLInputElement; x: number; y: number; fs: number; color: string; done: boolean; font: FontStyle; old?: Stroke } | null = null
   private cssW = 0
   private cssH = 0
   private dpr = 1
@@ -112,6 +140,7 @@ export class Surface {
       if (this.activeId === null) this.clearLive()
     })
     this.live.addEventListener('contextmenu', (e) => e.preventDefault())
+    this.live.addEventListener('dblclick', (e) => this.dblclick(e))
     this.live.addEventListener('wheel', (e) => this.wheel(e), { passive: false })
 
     this.ro = new ResizeObserver(() => this.refit())
@@ -149,6 +178,7 @@ export class Surface {
   setPage(page: Page | null, hist: History | null): void {
     this.cancelGesture()
     this.commitText()
+    if (this.page !== page) this.sel.clear()
     this.page = page
     this.hist = hist
     if (this.fit === 'free') this.fit = 'page'
@@ -168,6 +198,21 @@ export class Surface {
     return !!this.page && isPlane(this.page.bg)
   }
 
+  get is3D(): boolean {
+    return this.page?.bg === 'plane3d'
+  }
+
+  private view3D() {
+    const pg = this.page!
+    return pg.three ?? (pg.three = defaultView())
+  }
+
+  private zoom3D(f: number): void {
+    const v = this.view3D()
+    v.zoom = clamp(v.zoom * f, 0.02, 50)
+    this.planeChanged()
+  }
+
   private xf(): InkXf {
     return this.page ? inkXf(this.page) : IDENTITY
   }
@@ -179,6 +224,7 @@ export class Surface {
 
   /** Zoom as a percentage ("fit the whole page" = 100; on graphs the axes scale). */
   get zoomPercent(): number {
+    if (this.is3D && this.page) return Math.round((this.page.three?.zoom ?? 1) * 100)
     if (this.isPlanePage && this.page) {
       return Math.round((resolvePlane(this.page.bg, this.page.plane).ppu / PPU_DEFAULT) * 100)
     }
@@ -226,6 +272,17 @@ export class Surface {
   /** Whole page in view (on a graph: axes back to the start scale and place). */
   fitPage(): void {
     if (this.opts.viewLocked) return
+    if (this.is3D) {
+      const v = this.view3D()
+      const d = defaultView()
+      v.yaw = d.yaw
+      v.pitch = d.pitch
+      v.zoom = d.zoom
+      delete v.px
+      delete v.py
+      this.planeChanged()
+      return
+    }
     if (this.isPlanePage && this.page) {
       const o = this.page.plane
       if (o) {
@@ -259,6 +316,10 @@ export class Surface {
   /** Zoom by a factor around a screen point (default: the middle). */
   zoomBy(f: number, ax = this.cssW / 2, ay = this.cssH / 2): void {
     if (this.opts.viewLocked || this.cssW < 8) return
+    if (this.is3D) {
+      this.zoom3D(f)
+      return
+    }
     if (this.isPlanePage) {
       this.zoomPlane(f, ax, ay)
       return
@@ -296,6 +357,13 @@ export class Surface {
 
   panBy(dx: number, dy: number): void {
     if (this.opts.viewLocked) return
+    if (this.is3D) {
+      const v = this.view3D()
+      v.px = (v.px ?? 0) + dx / this.s
+      v.py = (v.py ?? 0) + dy / this.s
+      this.planeChanged()
+      return
+    }
     if (this.isPlanePage && this.page) {
       const { w, h } = this.pgSize()
       const r = resolvePlane(this.page.bg, this.page.plane)
@@ -436,11 +504,12 @@ export class Surface {
     ctx.beginPath()
     ctx.rect(0, 0, w, h)
     ctx.clip()
-    drawBackground(ctx, bg, w, h, this.page.plane)
+    drawBackground(ctx, bg, w, h, this.page.plane, this.page.three)
     if (bg !== 'none' && brandOn()) drawBrand(ctx, w, h, isDark(bg))
     this.inkCtx(ctx)
     drawStrokes(ctx, this.page.strokes)
     ctx.restore()
+    this.drawSelection(ctx)
   }
 
   // ---- editing -----------------------------------------------------------
@@ -448,12 +517,14 @@ export class Surface {
   undo(): void {
     if (!this.page || !this.hist) return
     this.commitText()
+    this.clearSelection()
     if (this.hist.undo(this.page)) this.changedAfterHistory()
   }
 
   redo(): void {
     if (!this.page || !this.hist) return
     this.commitText()
+    this.clearSelection()
     if (this.hist.redo(this.page)) this.changedAfterHistory()
   }
 
@@ -548,6 +619,8 @@ export class Surface {
     this.shapeDrag = null
     this.panDrag = null
     this.erasing = null
+    this.selDrag = null
+    this.orbit = null
     this.activeId = null
     this.gesture = null
     this.touches.clear()
@@ -565,6 +638,8 @@ export class Surface {
     this.shapeDrag = null
     this.panDrag = null
     this.erasing = null
+    this.selDrag = null
+    this.orbit = null
     if (this.activeId !== null) {
       try {
         this.live.releasePointerCapture(this.activeId)
@@ -584,7 +659,7 @@ export class Surface {
       my0: (a.y + b.y) / 2,
       tx0: this.tx,
       ty0: this.ty,
-      ppu0: r?.ppu ?? PPU_DEFAULT,
+      ppu0: this.is3D ? this.view3D().zoom : (r?.ppu ?? PPU_DEFAULT),
       ox0: r?.ox ?? 0.5,
       oy0: r?.oy ?? 0.5,
     }
@@ -598,6 +673,11 @@ export class Surface {
     const d = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y))
     const mx = (a.x + b.x) / 2
     const my = (a.y + b.y) / 2
+    if (this.is3D) {
+      this.view3D().zoom = clamp(g.ppu0 * (d / g.d0), 0.02, 50)
+      this.planeChanged()
+      return
+    }
     if (this.isPlanePage && this.page) {
       const { w, h } = this.pgSize()
       const ppu = clamp(g.ppu0 * (d / g.d0), PPU_MIN, PPU_MAX)
@@ -646,7 +726,7 @@ export class Surface {
       }
       if (this.penSeen && !this.opts.allowTouch() && ts0.tool !== 'hand') return // palm rejection
     }
-    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return
+    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1 && !(this.is3D && e.button === 2)) return
     if (this.activeId !== null || this.gesture) return // already busy with another pointer
     e.preventDefault()
     this.commitText()
@@ -657,7 +737,7 @@ export class Surface {
 
     const ts = ts0
     const barrelEraser = e.pointerType === 'pen' && (e.buttons & 32) !== 0
-    const tool: Tool = barrelEraser ? 'eraser' : e.button === 1 ? 'hand' : ts.tool
+    const tool: Tool = barrelEraser ? 'eraser' : e.button === 1 || e.button === 2 ? 'hand' : ts.tool
     const [x, y] = this.toInk(e)
     const [px, py] = this.toPage(e)
     const k = this.xf().k
@@ -668,9 +748,20 @@ export class Surface {
         return
       }
       const [cx, cy] = this.cssPoint(e)
+      if (this.is3D) {
+        // drag turns the whole graph; Shift + drag moves it
+        const v = this.view3D()
+        this.orbit = { sx: cx, sy: cy, yaw: v.yaw, pitch: v.pitch, px: v.px ?? 0, py: v.py ?? 0, pan: e.shiftKey }
+        this.el.classList.add('is-panning')
+        return
+      }
       const r = resolvePlane(this.page.bg, this.page.plane)
       this.panDrag = { sx: cx, sy: cy, tx: this.tx, ty: this.ty, ox: r.ox, oy: r.oy }
       this.el.classList.add('is-panning')
+      return
+    }
+    if (tool === 'select') {
+      this.selectDown(x, y, e.shiftKey)
       return
     }
     if (tool === 'eraser') {
@@ -719,6 +810,24 @@ export class Surface {
     }
     if (e.pointerId !== this.activeId) {
       this.hover(e)
+      return
+    }
+    if (this.orbit) {
+      const [cx, cy] = this.cssPoint(e)
+      const o = this.orbit
+      const v = this.view3D()
+      if (o.pan) {
+        v.px = o.px + (cx - o.sx) / this.s
+        v.py = o.py + (cy - o.sy) / this.s
+      } else {
+        v.yaw = o.yaw + (cx - o.sx) * 0.008
+        v.pitch = clamp(o.pitch + (cy - o.sy) * 0.008, -Math.PI / 2, Math.PI / 2)
+      }
+      this.scheduleRender()
+      return
+    }
+    if (this.selDrag) {
+      this.selectMove(...this.toInk(e))
       return
     }
     if (this.panDrag) {
@@ -782,6 +891,16 @@ export class Surface {
     } catch {
       /* already released */
     }
+    if (this.orbit) {
+      this.orbit = null
+      this.el.classList.remove('is-panning')
+      this.planeChanged()
+      return
+    }
+    if (this.selDrag) {
+      this.selectUp()
+      return
+    }
     if (this.panDrag) {
       this.panDrag = null
       this.el.classList.remove('is-panning')
@@ -792,6 +911,15 @@ export class Surface {
       const { removed, orig } = this.erasing
       this.erasing = null
       this.clearLive()
+      if (this.opts.getTool().rub) {
+        const after = this.page?.strokes
+        if (after && this.hist && (after.length !== orig.length || after.some((s, i) => s !== orig[i]))) {
+          this.hist.push({ t: 'swap', before: orig, after: after.slice() })
+          this.opts.onChange()
+          this.opts.onHistory()
+        }
+        return
+      }
       if (removed.length && this.page && this.hist) {
         // They were already taken off the page while dragging; record one undo step.
         const ids = new Set(removed.map((r) => r.id))
@@ -902,6 +1030,25 @@ export class Surface {
   private eraseTo(x0: number, y0: number, x1: number, y1: number): void {
     if (!this.page || !this.erasing) return
     const r = this.opts.getTool().size / 2 / this.xf().k
+    if (this.opts.getTool().rub) {
+      const n = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / Math.max(2, r / 2)))
+      let changed = false
+      for (let i = 0; i <= n; i++) {
+        const x = x0 + ((x1 - x0) * i) / n
+        const y = y0 + ((y1 - y0) * i) / n
+        const next: Stroke[] = []
+        for (const s of this.page.strokes) {
+          const parts = rubStroke(s, x, y, r)
+          if (parts) changed = true
+          next.push(...(parts ?? [s]))
+        }
+        // a point is one thing: touching its dot or its label removes both
+        const gone = new Set(this.page.strokes.filter((s) => s.point && !next.includes(s)).map((s) => s.point))
+        this.page.strokes = gone.size ? next.filter((s) => !s.point || !gone.has(s.point)) : next
+      }
+      if (changed) this.render()
+      return
+    }
     const hit = hitAlong(this.page.strokes, x0, y0, x1, y1, r)
     if (hit.length === 0) return
     const ids = new Set(hit.map((h) => h.id))
@@ -913,7 +1060,7 @@ export class Surface {
   // ---- text labels and points ----------------------------------------------
 
   /** Open a small text box on the page at ink position (x, y). */
-  private beginText(x: number, y: number, ts: ToolState): void {
+  private beginText(x: number, y: number, ts: ToolState, old?: Stroke): void {
     if (!this.page) return
     const k = this.xf().k
     const fs = ts.size / k
@@ -924,7 +1071,8 @@ export class Surface {
     input.autocomplete = 'off'
     input.spellcheck = false
     input.setAttribute('aria-label', 'Type the label, then press Enter')
-    this.editor = { input, x, y, fs, color: ts.color, done: false }
+    this.editor = { input, x, y, fs: old?.text ? old.text.fs : fs, color: old ? old.color : ts.color, done: false, font: old?.text ?? { ...ts.font }, old }
+    if (old?.text) input.value = old.text.s
     this.placeEditor()
     input.addEventListener('keydown', (ev) => {
       ev.stopPropagation()
@@ -953,7 +1101,7 @@ export class Surface {
     st.top = `${this.ty + py * this.s}px`
     st.fontSize = `${size}px`
     st.color = ed.color
-    st.fontFamily = TEXT_FONT
+    st.font = fontCss(ed.font, size)
     st.minWidth = `${Math.max(120, size * 4)}px`
   }
 
@@ -988,8 +1136,233 @@ export class Surface {
     this.editor = null
     const text = ed.input.value.replace(/\s+/g, ' ').trim()
     ed.input.remove()
+    const { ff, b, i, u } = ed.font
+    if (ed.old) {
+      const old = ed.old
+      const before = this.page.strokes.slice()
+      const after = text
+        ? before.map((s) => (s === old ? { ...s, text: { ...s.text!, s: text } } : s))
+        : before.filter((s) => s !== old)
+      this.swap(before, after)
+      return
+    }
     if (!text) return
-    this.commitMany([{ id: uid(), tool: 'pen', color: ed.color, size: 1, pts: [ed.x, ed.y, 0.5], pen: false, text: { s: text, fs: ed.fs } }])
+    this.commitMany([{ id: uid(), tool: 'pen', color: ed.color, size: 1, pts: [ed.x, ed.y, 0.5], pen: false, text: { s: text, fs: ed.fs, ff, b, i, u } }])
+  }
+
+  // ---- select, move, resize, copy ------------------------------------------
+
+  /** Apply a new stroke list as one undo step. */
+  private swap(before: Stroke[], after: Stroke[]): void {
+    if (!this.page || !this.hist) return
+    this.page.strokes = after.slice()
+    this.hist.push({ t: 'swap', before, after })
+    this.changed()
+  }
+
+  get selection(): Stroke[] {
+    return this.page ? this.page.strokes.filter((s) => this.sel.has(s.id)) : []
+  }
+
+  private pick(ids: Iterable<Stroke>): void {
+    for (const s of ids) {
+      this.sel.add(s.id)
+      // a dot and its label travel together
+      if (s.point) for (const o of this.page?.strokes ?? []) if (o.point === s.point) this.sel.add(o.id)
+    }
+  }
+
+  clearSelection(): void {
+    if (this.sel.size === 0) return
+    this.sel.clear()
+    this.render()
+    this.opts.onSelect?.()
+  }
+
+  selectAll(): void {
+    this.sel.clear()
+    this.pick(this.page?.strokes ?? [])
+    this.render()
+    this.opts.onSelect?.()
+  }
+
+  /** Selection box in css px of this surface. */
+  private selBox(): { x: number; y: number; w: number; h: number } | null {
+    const b = boundsOf(this.selection)
+    if (!b) return null
+    const x = this.xf()
+    const X = (v: number) => this.tx + this.s * (x.tx + x.k * v)
+    const Y = (v: number) => this.ty + this.s * (x.ty + x.k * v)
+    return { x: X(b.x0) - 6, y: Y(b.y0) - 6, w: X(b.x1) - X(b.x0) + 12, h: Y(b.y1) - Y(b.y0) + 12 }
+  }
+
+  private drawSelection(ctx: CanvasRenderingContext2D): void {
+    const box = this.selBox()
+    const d = this.selDrag
+    ctx.save()
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+    ctx.strokeStyle = '#2563eb'
+    ctx.lineWidth = 1.5
+    ctx.setLineDash([6, 4])
+    if (box) {
+      ctx.strokeRect(box.x, box.y, box.w, box.h)
+      ctx.setLineDash([])
+      ctx.fillStyle = '#ffffff'
+      ctx.lineWidth = 2.5
+      ctx.beginPath()
+      ctx.arc(box.x + box.w, box.y + box.h, 9, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.stroke()
+    }
+    if (d?.mode === 'box') {
+      const x = this.xf()
+      const X = (v: number) => this.tx + this.s * (x.tx + x.k * v)
+      const Y = (v: number) => this.ty + this.s * (x.ty + x.k * v)
+      ctx.setLineDash([6, 4])
+      ctx.lineWidth = 1.5
+      ctx.strokeRect(X(d.x0), Y(d.y0), X(d.x) - X(d.x0), Y(d.y) - Y(d.y0))
+    }
+    ctx.restore()
+  }
+
+  private selectDown(x: number, y: number, add: boolean): void {
+    if (!this.page) return
+    const k = this.xf().k
+    const tol = 12 / this.s / k
+    const b = boundsOf(this.selection)
+    const drag = (mode: SelDrag['mode'], ax = 0, ay = 0) => {
+      this.selDrag = { mode, x0: x, y0: y, x, y, before: this.page!.strokes.slice(), picked: this.selection, ax, ay }
+    }
+    if (b && Math.hypot(x - b.x1, y - b.y1) <= tol * 2) {
+      drag('scale', b.x0, b.y0)
+      return
+    }
+    const hit = [...this.page.strokes].reverse().find((s) => strokeHit(s, x, y, tol))
+    const inside = !!b && x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1
+    if (add && hit && this.sel.has(hit.id)) this.sel.delete(hit.id)
+    else if (hit && !this.sel.has(hit.id)) {
+      if (!add) this.sel.clear()
+      this.pick([hit])
+    }
+    if (hit || inside) drag('move')
+    else {
+      if (!add) this.sel.clear()
+      drag('box')
+    }
+    this.render()
+    this.opts.onSelect?.()
+  }
+
+  private selectMove(x: number, y: number): void {
+    const d = this.selDrag
+    if (!d || !this.page) return
+    d.x = x
+    d.y = y
+    if (d.mode !== 'box') {
+      const moved = new Map<string, Stroke>()
+      let k = 1
+      if (d.mode === 'scale') k = clamp(Math.max((x - d.ax) / Math.max(1, d.x0 - d.ax), (y - d.ay) / Math.max(1, d.y0 - d.ay)), 0.1, 20)
+      const dx = d.mode === 'move' ? x - d.x0 : 0
+      const dy = d.mode === 'move' ? y - d.y0 : 0
+      for (const s of d.picked) moved.set(s.id, transformStroke(s, dx, dy, k, d.ax, d.ay))
+      this.page.strokes = d.before.map((s) => moved.get(s.id) ?? s)
+    }
+    this.scheduleRender()
+  }
+
+  private selectUp(): void {
+    const d = this.selDrag
+    this.selDrag = null
+    if (!d || !this.page) return
+    if (d.mode === 'box') {
+      const x0 = Math.min(d.x0, d.x)
+      const x1 = Math.max(d.x0, d.x)
+      const y0 = Math.min(d.y0, d.y)
+      const y1 = Math.max(d.y0, d.y)
+      if (x1 - x0 > 2 || y1 - y0 > 2) {
+        this.pick(
+          this.page.strokes.filter((s) => {
+            const b = boundsOf([s])!
+            return b.x1 >= x0 && b.x0 <= x1 && b.y1 >= y0 && b.y0 <= y1
+          }),
+        )
+      }
+      this.render()
+    } else if (Math.hypot(d.x - d.x0, d.y - d.y0) * this.xf().k * this.s > 2) {
+      this.swap(d.before, this.page.strokes.slice())
+    } else {
+      this.page.strokes = d.before
+      this.render()
+    }
+    this.opts.onSelect?.()
+  }
+
+  copySelection(): boolean {
+    const s = this.selection
+    if (!s.length) return false
+    clipboard = copyStrokes(s, 0, 0)
+    pasteShift = 0
+    return true
+  }
+
+  paste(): boolean {
+    if (!this.page || !clipboard.length) return false
+    pasteShift += 30 / this.xf().k
+    this.addCopies(copyStrokes(clipboard, pasteShift, pasteShift))
+    return true
+  }
+
+  duplicateSelection(): void {
+    const d = 30 / this.xf().k
+    if (this.selection.length) this.addCopies(copyStrokes(this.selection, d, d))
+  }
+
+  private addCopies(copies: Stroke[]): void {
+    this.commitMany(copies)
+    this.sel = new Set(copies.map((c) => c.id))
+    this.render()
+    this.opts.onSelect?.()
+  }
+
+  deleteSelection(): void {
+    if (!this.page || !this.selection.length) return
+    const before = this.page.strokes.slice()
+    const after = before.filter((s) => !this.sel.has(s.id))
+    this.sel.clear()
+    this.swap(before, after)
+    this.opts.onSelect?.()
+  }
+
+  recolorSelection(color: string): void {
+    if (!this.page || !this.selection.length) return
+    const before = this.page.strokes.slice()
+    this.swap(before, before.map((s) => (this.sel.has(s.id) ? { ...s, color } : s)))
+  }
+
+  /** Change font or size (in screen px at the start) of the selected labels. */
+  restyleSelection(patch: FontStyle & { fs?: number }): void {
+    if (!this.page || !this.selection.some((s) => s.text)) return
+    const before = this.page.strokes.slice()
+    const k = this.xf().k
+    this.swap(
+      before,
+      before.map((s) => (this.sel.has(s.id) && s.text ? { ...s, text: { ...s.text, ...patch, fs: patch.fs ? patch.fs / k : s.text.fs } } : s)),
+    )
+  }
+
+  private dblclick(e: MouseEvent): void {
+    const ts = this.opts.getTool()
+    if (!this.page || (ts.tool !== 'select' && ts.tool !== 'text')) return
+    const r = this.live.getBoundingClientRect()
+    const [px, py] = this.cssToPage(e.clientX - r.left, e.clientY - r.top)
+    const x = this.xf()
+    const ix = (px - x.tx) / x.k
+    const iy = (py - x.ty) / x.k
+    const hit = [...this.page.strokes].reverse().find((s) => s.text && !s.point && strokeHit(s, ix, iy, 4))
+    if (!hit) return
+    this.commitText()
+    this.clearSelection()
+    this.beginText(hit.pts[0], hit.pts[1], ts, hit)
   }
 
   /** A dot with its letter (A, B, C...) and, on a graph, its coordinates. */

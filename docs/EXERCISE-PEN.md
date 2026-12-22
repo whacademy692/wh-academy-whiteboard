@@ -20,3 +20,8 @@ cleared by `?pen=0` or "Turn pen off here"); toolbar position `wha:exp:pos`, pre
 ## Security note
 The flag is local and unlocks nothing, but a student could turn the pen on for their own screen by typing `?pen=1`.
 PENDING (backend): server-verified teacher flag so the pen only starts when the server says so. See pending tasks in the project docs.
+
+## v214 (2026-12-22)
+- One whiteboard app everywhere: `npm run build`, then copy `dist/board` (without `frame-test.*`) to `games/board/` (site) and `board/` (wha-admin). The exercise pen opens it in a same-origin iframe (`board/index.html?embed=1`); the app posts `{type:'wha-board-back'}` to close.
+- PDF without print view: `ex-pdf.js` redraws the page block by block through SVG foreignObject (no library) and downloads it. The same file is `assets/js/pdf-save.js` in wha-admin (fee voucher, `plain: true`).
+- Pen: duplicate/copy/paste, thin quick strip, dock float/left/right/top/bottom. `?pen=` is removed from the address bar after it is read.

@@ -15,6 +15,8 @@ import {
   setLastBoardId,
 } from '../core/store'
 import { Surface, type ToolState } from '../core/surface'
+import { FONTS, type FontStyle } from '../core/fonts'
+import { EXAMPLES, VIEW_PRESETS, defaultView, namedPoints, parseObj } from '../core/three'
 import {
   BACKGROUNDS,
   ERASER_SIZES,
@@ -49,7 +51,11 @@ export interface AppConfig {
   kind: BoardKind
   /** exercise mode: the site page shown under the ink */
   site: string | null
+  /** opened inside a page of the site: show a "Back to page" button */
+  embed?: boolean
 }
+
+type Dock = 'top' | 'bottom' | 'left' | 'right'
 
 const SITE_HOSTS = new Set(['whacademypk.com', 'www.whacademypk.com'])
 export const DEFAULT_EXERCISE_URL = 'https://whacademypk.com/games/exercise-solutions.html'
@@ -72,10 +78,24 @@ export function readConfig(search: string): AppConfig {
   return {
     kind: exercise ? 'exercise' : 'board',
     site: exercise ? (safeSiteUrl(q.get('src')) ?? DEFAULT_EXERCISE_URL) : null,
+    embed: q.get('embed') === '1',
   }
 }
 
 const LS_SIDE = 'whb:sidebar'
+const LS_DOCK = 'whb:dock'
+const LS_STYLE = 'whb:style'
+const TEXT_PX: readonly number[] = TEXT_SIZES
+const OBJ_COLORS = ['#dc2626', '#2563eb', '#16a34a', '#7c3aed', '#ea580c', '#0891b2', '#db2777']
+
+function readStyle(): { rub: boolean; textSize: number; font: FontStyle } {
+  const d = { rub: true, textSize: 4, font: {} as FontStyle }
+  try {
+    return { ...d, ...(JSON.parse(lsGet(LS_STYLE) ?? '{}') as object) }
+  } catch {
+    return d
+  }
+}
 
 function lsGet(k: string): string | null {
   try {
@@ -114,7 +134,18 @@ export class App {
     if (this.tool === 'highlighter') this.markColor = c
     else this.penColor = c
   }
-  private sizeIdx: Record<Tool, number> = { pen: 1, highlighter: 1, eraser: 1, shape: 0, hand: 1, text: 1, point: 0 }
+  private sizeIdx: Record<Tool, number> = { pen: 1, highlighter: 1, eraser: 1, shape: 0, hand: 1, text: readStyle().textSize, point: 0, select: 1 }
+  private rub = readStyle().rub
+  private font: FontStyle = readStyle().font
+  private dock: Dock = (['top', 'bottom', 'left', 'right'] as const).find((d) => d === lsGet(LS_DOCK)) ?? (window.innerWidth < 600 ? 'left' : 'top')
+  private flyOpen = false
+  private quickShut = false
+  private spinning = 0
+  private panel3dShut = false
+  private err3d = ''
+  private readonly flyEl = h('div', { class: 'fly' })
+  private readonly panel3d = h('div', { class: 'panel3d', hidden: true })
+  private colEl = h('div', { class: 'col' })
   private shapeKind: ShapeKind = 'line'
   private shapeFill = false
   private panel: 'none' | 'shapes' | 'page' | 'colors' = 'none'
@@ -129,7 +160,7 @@ export class App {
   private boardList: BoardSummary[] = []
   private draw = false // exercise mode: ink on (page locked) or off (page scrolls)
   private iframe: HTMLIFrameElement | null = null
-  private readonly barFab = h('button', { class: 'btn barfab', type: 'button', onClick: () => this.setBarHidden(false) }, 'Tools')
+  private readonly barFab = h('div', { class: 'mini', role: 'toolbar', 'aria-label': 'Quick tools' })
 
   private readonly main: Surface
   private readonly scratch: Surface
@@ -167,8 +198,18 @@ export class App {
     const common = {
       getTool: (): ToolState => this.toolState(),
       allowTouch: () => this.fingerOk,
-      onFocus: (s: Surface) => this.setActive(s),
+      onFocus: (s: Surface) => {
+        this.stopSpin()
+        this.setActive(s)
+        if (this.flyOpen) {
+          this.flyOpen = false
+          this.renderBar()
+        }
+      },
       onHistory: () => this.refreshHistoryButtons(),
+      onSelect: () => {
+        if (this.tool === 'select') this.renderBar()
+      },
     }
     this.main = new Surface({
       ...common,
@@ -262,7 +303,7 @@ export class App {
     const i = this.sizeIdx[this.tool]
     const size =
       this.tool === 'text'
-        ? TEXT_SIZES[i]
+        ? TEXT_PX[i] ?? 42
         : this.tool === 'highlighter'
           ? HIGHLIGHTER_SIZES[i]
           : this.tool === 'eraser'
@@ -272,6 +313,8 @@ export class App {
       tool: this.tool,
       color: this.color,
       size,
+      rub: this.rub,
+      font: this.font,
       shape: this.shapeKind,
       fill: this.shapeFill,
       pointLabel: this.pointLabel,
@@ -280,6 +323,8 @@ export class App {
   }
 
   private attachPage(): void {
+    this.stopSpin()
+    this.err3d = ''
     this.main.setPage(this.page, this.histFor(this.page))
     this.scratch.setPage(this.board.scratch, this.histFor(this.board.scratch))
     this.setActive(this.main)
@@ -292,6 +337,10 @@ export class App {
     this.scratch.setFocused(s === this.scratch)
     this.refreshHistoryButtons()
     if (changed && this.board) this.renderSub()
+  }
+
+  private saveStyle(): void {
+    lsSet(LS_STYLE, JSON.stringify({ rub: this.rub, textSize: this.sizeIdx.text, font: this.font }))
   }
 
   private touch(_which: 'main' | 'scratch'): void {
@@ -348,8 +397,9 @@ export class App {
 
     this.paneEl.append(this.buildPaneHeader(), this.paneBody)
     this.workEl.append(this.mainBox, this.splitter, this.paneEl)
-    const col = h('div', { class: 'col' }, this.barEl, this.workEl)
-    this.root.append(this.sideEl, col)
+    this.mainBox.append(this.panel3d)
+    this.colEl.append(this.barEl, this.workEl, this.flyEl)
+    this.root.append(this.sideEl, this.colEl)
 
     this.titleInput.addEventListener('input', () => {
       this.board.title = this.titleInput.value
@@ -382,6 +432,10 @@ export class App {
   private renderBar(): void {
     const bar = this.barEl
     bar.replaceChildren()
+    const rail = this.dock === 'left' || this.dock === 'right'
+    this.colEl.className = `col dock-${this.dock}`
+    this.flyEl.replaceChildren()
+    this.flyEl.hidden = !(rail && this.flyOpen && !bar.hidden)
     const exercise = this.cfg.kind === 'exercise'
 
     const toolBtn = (t: Tool, label: string, extra = '') =>
@@ -391,7 +445,7 @@ export class App {
           class: 'btn btn--tool' + (this.tool === t ? ' is-on' : '') + extra,
           type: 'button',
           'aria-pressed': this.tool === t,
-          onClick: () => this.setTool(t),
+          onClick: () => this.toolClicked(t),
         },
         label,
       )
@@ -408,7 +462,9 @@ export class App {
           title: 'Draw shapes and diagrams',
           onClick: () => {
             this.tool = 'shape'
+            this.main.clearSelection()
             this.panel = this.panel === 'shapes' ? 'none' : 'shapes'
+            if (rail) this.flyOpen = this.panel === 'shapes' || !this.flyOpen
             this.renderBar()
           },
         },
@@ -434,7 +490,7 @@ export class App {
       )
     }
     tools.append(toolBtn('text', 'Text'))
-    if (!exercise) tools.append(toolBtn('point', 'Point'), toolBtn('hand', 'Move'))
+    if (!exercise) tools.append(toolBtn('select', 'Select'), toolBtn('point', 'Point'), toolBtn('hand', this.main.is3D ? 'Rotate' : 'Move'))
 
     const colors = h('div', { class: 'grp', role: 'group', 'aria-label': 'Colour' })
     const quick: readonly string[] = this.tool === 'highlighter' ? HIGHLIGHT_COLORS : PALETTE
@@ -470,6 +526,9 @@ export class App {
 
     const sizes = h('div', { class: 'grp', role: 'group', 'aria-label': 'Size' })
     const sizeTool: Tool = this.tool === 'hand' ? 'pen' : this.tool
+    sizes.hidden = this.tool === 'text' || this.tool === 'select'
+    const eraseKind = (v: boolean, label: string, hint: string) =>
+      h('button', { class: 'btn' + (this.rub === v ? ' is-on' : ''), type: 'button', title: hint, 'aria-pressed': this.rub === v, onClick: () => { this.rub = v; this.saveStyle(); this.renderBar(); this.renderQuick() } }, label)
     ;[0, 1, 2].forEach((i) => {
       const dot = h('span', { class: 'dot' })
       dot.style.setProperty('--d', `${10 + i * 8}px`)
@@ -484,12 +543,14 @@ export class App {
             onClick: () => {
               this.sizeIdx[sizeTool] = i
               this.renderBar()
+              this.renderQuick()
             },
           },
           dot,
         ),
       )
     })
+    if (this.tool === 'eraser') sizes.append(eraseKind(true, 'Rub', 'Rub out only the part under the eraser'), eraseKind(false, 'Whole', 'Remove the whole drawing that is touched'))
 
     const edit = h(
       'div',
@@ -547,10 +608,33 @@ export class App {
         { class: 'grp' },
         this.exportBtn,
         h('button', { class: 'btn', type: 'button', onClick: () => void this.toggleFullscreen() }, 'Full'),
-        h('button', { class: 'btn', type: 'button', onClick: () => this.setBarHidden(true) }, 'Hide bar'),
+        h('button', { class: 'btn', type: 'button', title: 'Shrink the toolbar to a small icon', onClick: () => this.setBarHidden(true) }, 'Icon'),
+        this.dockPicker(),
       ),
     )
-    bar.append(...parts, this.subEl)
+    const back = this.cfg.embed ? h('button', { class: 'btn btn--back', type: 'button', onClick: () => void this.backToPage() }, rail ? '← Back' : '← Back to page') : null
+    if (rail) {
+      // a narrow rail of tools; colours, sizes and the rest open beside it
+      tools.querySelectorAll('button').forEach((b) => {
+        if (b.textContent?.startsWith('Shapes')) b.textContent = 'Shapes'
+      })
+      const dot = h('button', { class: 'swatch', type: 'button', 'aria-label': 'Colour and options' })
+      dot.style.setProperty('--c', this.color)
+      dot.addEventListener('click', () => this.toggleFly())
+      this.exportBtn.firstChild!.textContent = 'PDF'
+      bar.append(
+        ...[back, tools, dot, this.undoBtn, this.redoBtn, this.exportBtn, h('button', { class: 'btn' + (this.flyOpen ? ' is-on' : ''), type: 'button', onClick: () => this.toggleFly() }, 'Options')].filter((x) => x !== null),
+      )
+      const rest = parts.filter((p) => p !== tools && p !== edit)
+      rest.forEach((p) => {
+        if (p.contains(this.exportBtn)) p.querySelector('.btn--primary')?.remove()
+      })
+      this.flyEl.append(...rest, h('div', { class: 'grp' }, h('button', { class: 'btn', type: 'button', onClick: () => this.active.clearPage() }, 'Clear')), this.subEl)
+    } else {
+      this.exportBtn.firstChild!.textContent = 'Save PDF'
+      if (back) bar.append(back)
+      bar.append(...parts, this.subEl)
+    }
     this.renderSub()
     this.refreshHistoryButtons()
     this.refreshStatus()
@@ -558,9 +642,40 @@ export class App {
   }
 
   private pickColor(c: string): void {
-    if (this.tool === 'eraser' || this.tool === 'hand') this.tool = 'pen'
+    if (this.tool === 'select' && this.active.selection.length) this.active.recolorSelection(c)
+    else if (this.tool === 'eraser' || this.tool === 'hand') this.tool = 'pen'
     this.color = c
     this.renderBar()
+    this.renderQuick()
+  }
+
+  private toolClicked(t: Tool): void {
+    if (this.dock === 'left' || this.dock === 'right') this.flyOpen = this.tool === t ? !this.flyOpen : true
+    this.setTool(t)
+  }
+
+  private toggleFly(): void {
+    this.flyOpen = !this.flyOpen
+    this.renderBar()
+  }
+
+  private dockPicker(): HTMLElement {
+    const sel = h('select', { class: 'sel', 'aria-label': 'Where the toolbar sits', title: 'Where the toolbar sits' })
+    for (const [v, label] of [['top', 'Top'], ['bottom', 'Bottom'], ['left', 'Left'], ['right', 'Right']] as const) sel.append(h('option', { value: v, selected: v === this.dock }, label))
+    sel.addEventListener('change', () => {
+      this.dock = sel.value as Dock
+      lsSet(LS_DOCK, this.dock)
+      this.flyOpen = false
+      this.renderBar()
+    })
+    return sel
+  }
+
+  private async backToPage(): Promise<void> {
+    this.stopSpin()
+    this.active.commitText()
+    await this.saver.flush()
+    window.parent.postMessage({ type: 'wha-board-back' }, window.location.origin)
   }
 
   private syncCursor(): void {
@@ -574,13 +689,16 @@ export class App {
     const sub = this.subEl
     sub.replaceChildren()
     this.barEl.querySelector(':scope > .tray')?.remove()
-    if (this.panel === 'shapes') this.barEl.append(this.shapesTray())
-    if (this.panel === 'colors') this.barEl.append(this.colorsTray())
+    this.flyEl.querySelector(':scope > .tray')?.remove()
+    const host = this.dock === 'left' || this.dock === 'right' ? this.flyEl : this.barEl
+    if (this.panel === 'shapes') host.append(this.shapesTray())
+    if (this.panel === 'colors') host.append(this.colorsTray())
     const opts = this.toolOptions()
     if (opts) sub.append(opts)
     if (this.panel === 'page' && this.cfg.kind !== 'exercise') sub.append(this.pageSettings())
     const pg = this.active.currentPage
-    if (pg && isPlane(pg.bg) && this.cfg.kind !== 'exercise') sub.append(this.planeSettings(pg))
+    if (pg && isPlane(pg.bg) && pg.bg !== 'plane3d' && this.cfg.kind !== 'exercise') sub.append(this.planeSettings(pg))
+    this.render3dPanel()
     sub.hidden = sub.childElementCount === 0
     requestAnimationFrame(() => {
       this.main.refit()
@@ -589,10 +707,58 @@ export class App {
   }
 
   /** A small row under the toolbar for the tool in use (text symbols, point labels). */
+  private fontControls(onChange: (patch: FontStyle & { fs?: number }) => void, cur: FontStyle, fsIdx: number): HTMLElement {
+    const wrap = h('div', { class: 'grp', role: 'group', 'aria-label': 'Text style' })
+    const ff = h('select', { class: 'sel', 'aria-label': 'Font style' })
+    FONTS.forEach((f) => ff.append(h('option', { value: f.id, selected: f.id === (cur.ff ?? 'sys') }, f.label)))
+    ff.addEventListener('change', () => onChange({ ff: ff.value }))
+    const fz = h('select', { class: 'sel', 'aria-label': 'Font size' })
+    TEXT_PX.forEach((n, i) => fz.append(h('option', { value: String(i), selected: i === fsIdx }, `Size ${n}`)))
+    fz.addEventListener('change', () => {
+      this.sizeIdx.text = Number(fz.value)
+      onChange({ fs: TEXT_PX[Number(fz.value)] })
+    })
+    const tg = (k: 'b' | 'i' | 'u', label: string, name: string, on: boolean) => {
+      const b = h('button', { class: `btn btn--f${k}` + (on ? ' is-on' : ''), type: 'button', 'aria-pressed': on, 'aria-label': name, title: name }, label)
+      b.addEventListener('mousedown', (e) => e.preventDefault())
+      b.addEventListener('click', () => onChange({ [k]: !on }))
+      return b
+    }
+    wrap.append(ff, fz, tg('b', 'B', 'Bold', cur.b !== false), tg('i', 'I', 'Italic', !!cur.i), tg('u', 'U', 'Underline', !!cur.u))
+    return wrap
+  }
+
   private toolOptions(): HTMLElement | null {
+    if (this.tool === 'select') {
+      const row = h('div', { class: 'psettings', role: 'group', 'aria-label': 'Selection' })
+      const picked = this.active.selection
+      const act = (label: string, fn: () => void, off = false, hint = '') => h('button', { class: 'btn', type: 'button', disabled: off, title: hint, onClick: () => { fn(); this.renderBar() } }, label)
+      row.append(
+        act('Duplicate', () => this.active.duplicateSelection(), !picked.length, 'Ctrl+D'),
+        act('Copy', () => void this.active.copySelection(), !picked.length, 'Ctrl+C'),
+        act('Paste', () => void this.active.paste(), false, 'Ctrl+V'),
+        act('Delete', () => this.active.deleteSelection(), !picked.length, 'Delete key'),
+        act('Select all', () => this.active.selectAll(), false, 'Ctrl+A'),
+        h('span', { class: 'fld__t' }, picked.length ? `${picked.length} selected. Drag to move, round handle to resize, a colour recolours.` : 'Click a drawing, or drag a box around several.'),
+      )
+      const t = picked.find((x) => x.text)?.text
+      if (t) {
+        const idx = TEXT_PX.findIndex((n) => n >= t.fs - 0.5)
+        row.append(this.fontControls((patch) => { this.active.restyleSelection(patch); this.renderBar() }, t, idx))
+      }
+      return row
+    }
     if (this.tool === 'text') {
-      const row = h('div', { class: 'psettings', role: 'group', 'aria-label': 'Label symbols' })
-      row.append(h('span', { class: 'fld__t' }, 'Click on the page, type, press Enter.'))
+      const row = h('div', { class: 'psettings', role: 'group', 'aria-label': 'Text options' })
+      row.append(
+        this.fontControls((patch) => {
+          const { fs: _fs, ...f } = patch
+          this.font = { ...this.font, ...f }
+          this.saveStyle()
+          this.renderBar()
+        }, this.font, this.sizeIdx.text),
+        h('span', { class: 'fld__t' }, 'Click, type, press Enter. Double-click a label to edit it.'),
+      )
       for (const sym of ['θ', 'α', 'β', 'π', 'λ', 'Δ', '∠', '°', '√', '²', '³', '±', '×', '÷', '≤', '≥', '≠', '∞', '→']) {
         const b = h('button', { class: 'btn btn--sym', type: 'button', 'aria-label': `Insert ${sym}` }, sym)
         // keep the focus in the text box while a symbol is inserted
@@ -819,6 +985,103 @@ export class App {
     return wrap
   }
 
+  // ---- 3D graph ------------------------------------------------------------
+
+  private stopSpin(): void {
+    if (!this.spinning) return
+    cancelAnimationFrame(this.spinning)
+    this.spinning = 0
+    if (this.board) this.render3dPanel()
+  }
+
+  private toggleSpin(): void {
+    if (this.spinning) {
+      this.stopSpin()
+      return
+    }
+    const pg = this.page
+    const step = () => {
+      const v = pg.three ?? (pg.three = defaultView())
+      v.yaw += 0.006
+      this.main.render()
+      this.spinning = requestAnimationFrame(step)
+    }
+    this.spinning = requestAnimationFrame(step)
+    this.render3dPanel()
+  }
+
+  /** The object list of a 3D page: type "A=(1,2,3)", "2x+y-z=4", "z=x^2", "sphere((0,0,0),3)"... */
+  private render3dPanel(): void {
+    const box = this.panel3d
+    const pg = this.main.currentPage
+    box.hidden = !pg || pg.bg !== 'plane3d' || this.cfg.kind === 'exercise'
+    if (box.hidden || !pg) return
+    const v = pg.three ?? (pg.three = defaultView())
+    const save = () => {
+      this.main.planeChanged()
+      this.render3dPanel()
+    }
+    box.replaceChildren()
+    const head = h('button', { class: 'btn', type: 'button', 'aria-expanded': !this.panel3dShut, onClick: () => { this.panel3dShut = !this.panel3dShut; this.render3dPanel() } }, this.panel3dShut ? '3D objects ▸' : '3D objects ▾')
+    box.append(head)
+    if (this.panel3dShut) return
+    const input = h('input', { class: 'in3d', type: 'text', maxlength: '120', placeholder: 'z = x^2/4  or  (1,2,3)', 'aria-label': 'New 3D object', autocomplete: 'off', spellcheck: 'false' })
+    const add = (src: string) => {
+      const text = src.trim()
+      if (!text) return
+      try {
+        parseObj(text, namedPoints(v.objs))
+      } catch (e) {
+        this.err3d = (e as Error).message
+        this.render3dPanel()
+        const again = box.querySelector<HTMLInputElement>('.in3d')
+        if (again) again.value = text
+        return
+      }
+      this.err3d = ''
+      v.objs.push({ id: uid(), src: text, color: OBJ_COLORS[v.objs.length % OBJ_COLORS.length] })
+      save()
+    }
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation()
+      if (e.key === 'Enter') add(input.value)
+    })
+    const ex = h('select', { class: 'sel', 'aria-label': 'Examples' }, h('option', { value: '' }, 'Add an example…'))
+    EXAMPLES.forEach((e) => ex.append(h('option', { value: e }, e)))
+    ex.addEventListener('change', () => add(ex.value))
+    box.append(h('div', { class: 'row3d' }, input, h('button', { class: 'btn btn--primary', type: 'button', onClick: () => add(input.value) }, 'Add')), ex)
+    if (this.err3d) box.append(h('p', { class: 'err3d', role: 'alert' }, this.err3d))
+    for (const o of v.objs) {
+      const dot = h('button', { class: 'swatch' + (o.hidden ? ' is-off' : ''), type: 'button', title: 'Show or hide', 'aria-label': `Show or hide ${o.src}`, onClick: () => { o.hidden = !o.hidden; save() } })
+      dot.style.setProperty('--c', o.hidden ? '#ffffff' : o.color)
+      box.append(h('div', { class: 'row3d' }, dot, h('span', { class: 'src3d' }, o.src), h('button', { class: 'btn btn--danger', type: 'button', 'aria-label': `Delete ${o.src}`, onClick: () => { v.objs = v.objs.filter((x) => x.id !== o.id); save() } }, '×')))
+    }
+    const presets = h('div', { class: 'row3d row3d--wrap' })
+    VIEW_PRESETS.forEach((p) => presets.append(h('button', { class: 'btn', type: 'button', onClick: () => { this.stopSpin(); v.yaw = p.yaw; v.pitch = p.pitch; save() } }, p.label)))
+    const flag = (label: string, on: boolean, fn: () => void) => h('button', { class: 'btn' + (on ? ' is-on' : ''), type: 'button', 'aria-pressed': on, onClick: fn }, label)
+    presets.append(
+      flag('Rotate', this.tool === 'hand', () => this.setTool('hand')),
+      flag('Auto turn', !!this.spinning, () => this.toggleSpin()),
+      flag('Grid', v.grid !== false, () => { v.grid = v.grid === false; save() }),
+      flag('Numbers', v.numbers !== false, () => { v.numbers = v.numbers === false; save() }),
+      h('button', { class: 'btn', type: 'button', onClick: () => { this.stopSpin(); this.main.fitPage(); this.render3dPanel() } }, 'Reset view'),
+    )
+    const names = h('div', { class: 'row3d' })
+    for (const [key, axis] of [['xName', 'x'], ['yName', 'y'], ['zName', 'z']] as const) {
+      const inp = h('input', { class: 'in3d', type: 'text', maxlength: '12', placeholder: axis, 'aria-label': `Name ${axis} name`, autocomplete: 'off' })
+      inp.value = pg.plane?.[key] ?? ''
+      inp.addEventListener('input', () => {
+        const plane = { ...pg.plane }
+        if (inp.value) plane[key] = inp.value
+        else delete plane[key]
+        pg.plane = plane
+        this.main.planeChanged()
+      })
+      names.append(inp)
+    }
+    box.append(presets, h('span', { class: 'fld__t' }, 'Axis names'), names, h('p', { class: 'hint' }, 'Rotate: drag to turn, Shift+drag to move, wheel or pinch to zoom. With the pen, right-drag turns. Pen writing stays on the screen while the graph turns.'))
+  }
+
   // ---- zoom bar ------------------------------------------------------------
 
   private renderZoom(): void {
@@ -856,9 +1119,75 @@ export class App {
     this.renderBar()
   }
 
+  /** The small icon with a thin strip of the current tool's choices. */
+  private renderQuick(): void {
+    const box = this.barFab
+    if (box.hidden) return
+    box.replaceChildren()
+    const full = h('button', { class: 'mini__main', type: 'button', title: 'Open the full toolbar (drag to move)', 'aria-label': 'Open the full toolbar' }, h('img', { src: './logo.png', alt: '', width: '34', height: '34' }))
+    let moved = false
+    full.addEventListener('pointerdown', (e) => {
+      moved = false
+      const r = box.getBoundingClientRect()
+      const host = this.mainBox.getBoundingClientRect()
+      const dx = e.clientX - r.left
+      const dy = e.clientY - r.top
+      const mv = (ev: PointerEvent) => {
+        if (!moved && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 6) return
+        moved = true
+        box.style.left = `${Math.min(host.width - 60, Math.max(0, ev.clientX - host.left - dx))}px`
+        box.style.top = `${Math.min(host.height - 60, Math.max(0, ev.clientY - host.top - dy))}px`
+      }
+      const up = () => {
+        window.removeEventListener('pointermove', mv)
+        window.removeEventListener('pointerup', up)
+      }
+      window.addEventListener('pointermove', mv)
+      window.addEventListener('pointerup', up)
+    })
+    full.addEventListener('click', () => {
+      if (!moved) this.setBarHidden(false)
+    })
+    const fold = h('button', { class: 'mini__b', type: 'button', 'aria-expanded': !this.quickShut, 'aria-label': this.quickShut ? 'Show quick tools' : 'Hide quick tools', onClick: () => { this.quickShut = !this.quickShut; this.renderQuick() } }, this.quickShut ? '▾' : '▴')
+    box.append(full, fold)
+    if (this.quickShut) return
+    const strip = h('div', { class: 'mini__strip' })
+    const tb = (t: Tool, glyph: string, name: string) => h('button', { class: 'mini__b' + (this.tool === t ? ' is-on' : ''), type: 'button', title: name, 'aria-label': name, onClick: () => { this.setTool(t); this.renderQuick() } }, glyph)
+    strip.append(tb('pen', '✎', 'Pen'), tb('highlighter', '▌', 'Marker'), tb('eraser', '⌫', 'Eraser'), tb('select', '➤', 'Select'))
+    if (this.cfg.kind !== 'exercise') strip.append(tb('hand', '✥', this.main.is3D ? 'Rotate' : 'Move'))
+    if (this.tool === 'eraser') {
+      const eb = (v: boolean, t: string, name: string) => h('button', { class: 'mini__b' + (this.rub === v ? ' is-on' : ''), type: 'button', title: name, 'aria-label': name, onClick: () => { this.rub = v; this.saveStyle(); this.renderQuick() } }, t)
+      strip.append(eb(true, '◐', 'Rub part only'), eb(false, '●', 'Erase whole item'))
+    } else if (this.tool !== 'hand') {
+      for (const c of this.tool === 'highlighter' ? HIGHLIGHT_COLORS : PALETTE) {
+        const b = h('button', { class: 'swatch' + (this.color.toLowerCase() === c.toLowerCase() ? ' is-on' : ''), type: 'button', 'aria-label': `Colour ${c}`, onClick: () => this.pickColor(c) })
+        b.style.setProperty('--c', c)
+        strip.append(b)
+      }
+    }
+    if (this.tool === 'select') {
+      strip.append(
+        h('button', { class: 'mini__b', type: 'button', title: 'Duplicate', 'aria-label': 'Duplicate', onClick: () => this.active.duplicateSelection() }, '⧉'),
+        h('button', { class: 'mini__b', type: 'button', title: 'Delete', 'aria-label': 'Delete', onClick: () => this.active.deleteSelection() }, '✕'),
+      )
+    } else if (this.tool !== 'hand' && this.tool !== 'text') {
+      const t = this.tool
+      ;[0, 1, 2].forEach((i) => {
+        const dot = h('span', { class: 'dot' })
+        dot.style.setProperty('--d', `${8 + i * 7}px`)
+        strip.append(h('button', { class: 'mini__b' + (this.sizeIdx[t] === i ? ' is-on' : ''), type: 'button', 'aria-label': ['Small', 'Medium', 'Large'][i], onClick: () => { this.sizeIdx[t] = i; this.renderQuick() } }, dot))
+      })
+    }
+    strip.append(h('button', { class: 'mini__b', type: 'button', title: 'Undo', 'aria-label': 'Undo', onClick: () => this.active.undo() }, '↶'))
+    box.append(strip)
+  }
+
   private setBarHidden(hide: boolean): void {
     this.barEl.hidden = hide
+    this.flyOpen = false
+    this.flyEl.hidden = true
     this.barFab.hidden = !hide
+    this.renderQuick()
     requestAnimationFrame(() => {
       this.main.refit()
       this.scratch.refit()
@@ -866,6 +1195,8 @@ export class App {
   }
 
   private setTool(t: Tool): void {
+    if (t !== 'select') this.main.clearSelection()
+    if (t !== 'select') this.scratch.clearSelection()
     this.tool = t
     if (t !== 'shape' && this.panel === 'shapes') this.panel = 'none'
     if (t !== 'text') this.main.commitText()
@@ -883,6 +1214,9 @@ export class App {
       delete pl.zName
     }
     surf.setBackground(bg)
+    // on a 3D graph the first thing wanted is to turn it
+    if (bg === 'plane3d') this.tool = 'hand'
+    else if (this.tool === 'hand') this.tool = 'pen'
     // keep ink visible: black ink on a blackboard is invisible, white chalk on white too
     if (isDark(bg) && this.penColor === PALETTE[0]) this.penColor = PALETTE[1]
     else if (prev && isDark(prev) && !isDark(bg) && this.penColor === PALETTE[1]) this.penColor = PALETTE[0]
@@ -933,6 +1267,7 @@ export class App {
     if (src.orient) copy.orient = src.orient
     if (src.size) copy.size = { ...src.size }
     if (src.plane) copy.plane = { ...src.plane }
+    if (src.three) copy.three = structuredClone(src.three)
     this.board.pages.splice(this.pageIdx + 1, 0, copy)
     this.touch('main')
     this.selectPage(this.pageIdx + 1)
@@ -1063,7 +1398,8 @@ export class App {
           h('button', { class: 'btn btn--rail' + (i === this.pageIdx ? ' is-on' : ''), type: 'button', 'aria-label': `Page ${i + 1}`, onClick: () => this.selectPage(i) }, String(i + 1)),
         ),
       )
-      rail.append(h('button', { class: 'btn btn--rail', type: 'button', 'aria-label': 'Add page', onClick: () => this.addPage() }, '+'))
+      rail.append(h('button', { class: 'btn btn--rail', type: 'button', 'aria-label': 'Add page', title: 'Add a page to this board', onClick: () => this.addPage() }, '+'))
+      rail.append(h('button', { class: 'btn btn--rail', type: 'button', title: 'All boards / new board', onClick: () => { this.sideCollapsed = false; this.sideTab = 'boards'; this.renderSide(); requestAnimationFrame(() => this.main.refit()) } }, 'All'))
       side.append(rail)
       return
     }
@@ -1101,7 +1437,7 @@ export class App {
         ctx.fillStyle = '#eef0f4'
         ctx.fillRect(0, 0, cv.width, cv.height)
         ctx.setTransform(k, 0, 0, k, 0, 0)
-        drawBackground(ctx, p.bg, sz.w, sz.h, p.plane)
+        drawBackground(ctx, p.bg, sz.w, sz.h, p.plane, p.three)
         drawStrokes(ctx, p.strokes)
       }
       wrap.append(
@@ -1220,21 +1556,14 @@ export class App {
     const name = safeFileName(b.title)
     let out: Awaited<ReturnType<typeof savePdf>>
     try {
-      // the save window (where the browser has one) opens straight from this click
-      out = await savePdf(async () => {
-        toast('Preparing PDF…')
-        return boardToPdf(b)
-      }, name)
+      toast('Preparing PDF…')
+      out = await savePdf(() => boardToPdf(b), name)
     } catch {
       this.exporting = false
       toast('PDF could not be created. Your board is still safe on this device.')
       return
     }
     this.exporting = false
-    if (out.result === 'cancelled') {
-      toast('PDF not saved.')
-      return
-    }
     b.exportedAt = Date.now()
     if (b.id === this.board.id) this.board.exportedAt = b.exportedAt
     try {
@@ -1245,7 +1574,7 @@ export class App {
     }
     this.renderSide()
     this.refreshStatus()
-    const where = out.result === 'saved' ? `Saved as “${out.name}”.` : `“${out.name}” is in your downloads.`
+    const where = `“${out.name}” is in your Downloads folder.`
     toast(`PDF saved. ${where}`)
     for (;;) {
       const next = await modal<'keep' | 'delete' | 'again'>(
@@ -1281,7 +1610,21 @@ export class App {
     const t = e.target as HTMLElement | null
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return
     const mod = e.ctrlKey || e.metaKey
-    if (mod && e.key.toLowerCase() === 'z') {
+    const k = e.key.toLowerCase()
+    const sel = this.active.selection.length > 0
+    const after = (fn: () => unknown) => {
+      e.preventDefault()
+      fn()
+      this.renderBar()
+    }
+    if (mod && k === 'c' && sel) after(() => this.active.copySelection())
+    else if (mod && k === 'x' && sel) after(() => { this.active.copySelection(); this.active.deleteSelection() })
+    else if (mod && k === 'v') after(() => { if (this.active.paste()) this.tool = 'select' })
+    else if (mod && k === 'd' && sel) after(() => this.active.duplicateSelection())
+    else if (mod && k === 'a') after(() => { this.tool = 'select'; this.active.selectAll() })
+    else if (!mod && (e.key === 'Delete' || e.key === 'Backspace') && sel) after(() => this.active.deleteSelection())
+    else if (e.key === 'Escape' && sel) after(() => this.active.clearSelection())
+    else if (mod && e.key.toLowerCase() === 'z') {
       e.preventDefault()
       if (e.shiftKey) this.active.redo()
       else this.active.undo()
@@ -1293,7 +1636,8 @@ export class App {
     else if (!mod && e.key === 'e') this.setTool('eraser')
     else if (!mod && e.key === 't') this.setTool('text')
     else if (!mod && e.key === 'o' && this.cfg.kind !== 'exercise') this.setTool('point')
-    else if (!mod && e.key === 'v' && this.cfg.kind !== 'exercise') this.setTool('hand')
+    else if (!mod && e.key === 'v' && this.cfg.kind !== 'exercise') this.setTool('select')
+    else if (!mod && e.key === 'm' && this.cfg.kind !== 'exercise') this.setTool('hand')
     else if (!mod && e.key === 's') {
       this.tool = 'shape'
       this.panel = 'shapes'

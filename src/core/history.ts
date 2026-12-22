@@ -5,6 +5,8 @@ export type Op =
   | { t: 'add'; ss: Stroke[] }
   | { t: 'del'; ss: Stroke[]; at: number[] }
   | { t: 'bg'; from: Background; to: Background }
+  /** strokes moved, resized, recoloured or partly rubbed out: the whole list before and after */
+  | { t: 'swap'; before: Stroke[]; after: Stroke[] }
   | { t: 'orient'; from: Orient; to: Orient; sizeFrom?: { w: number; h: number } }
   | { t: 'size'; from: { w: number; h: number } | undefined; to: { w: number; h: number } | undefined }
 
@@ -19,6 +21,9 @@ export function applyOp(page: Page, op: Op): void {
       page.strokes = page.strokes.filter((s) => !ids.has(s.id))
       break
     }
+    case 'swap':
+      page.strokes = op.after.slice()
+      break
     case 'bg':
       page.bg = op.to
       break
@@ -53,6 +58,9 @@ export function revertOp(page: Page, op: Op): void {
     case 'del':
       // `at` is ascending, so inserting in order restores the original z-order.
       op.ss.forEach((s, i) => page.strokes.splice(op.at[i], 0, s))
+      break
+    case 'swap':
+      page.strokes = op.before.slice()
       break
     case 'bg':
       page.bg = op.from

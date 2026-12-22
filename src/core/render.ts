@@ -1,7 +1,11 @@
 import type { BgDot, BgLine, BgShape } from './bgshape'
+import { fontCss } from './fonts'
 import { strokePolygon } from './geometry'
+import { draw3D } from './three'
 import { planeShape } from './plane'
-import type { Background, PlaneOpts, ShapeMeta, Stroke } from './types'
+import type { Background, PlaneOpts, ShapeMeta, Stroke, View3D } from './types'
+
+export { TEXT_FONT } from './fonts'
 
 export const HIGHLIGHT_ALPHA = 0.35
 
@@ -74,9 +78,14 @@ export function backgroundShape(bg: Background, w: number, h: number, plane?: Pl
   return { lines, dots, texts: [] }
 }
 
-export function drawBackground(ctx: CanvasRenderingContext2D, bg: Background, w: number, h: number, plane?: PlaneOpts): void {
+export function drawBackground(ctx: CanvasRenderingContext2D, bg: Background, w: number, h: number, plane?: PlaneOpts, three?: View3D): void {
   ctx.save()
   if (bg === 'none') {
+    ctx.restore()
+    return
+  }
+  if (bg === 'plane3d') {
+    draw3D(ctx, w, h, three, plane)
     ctx.restore()
     return
   }
@@ -201,18 +210,18 @@ export function drawShape(ctx: CanvasRenderingContext2D, color: string, size: nu
   ctx.restore()
 }
 
-export const TEXT_FONT = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif"
 
 /** Draw a text label whose left/top corner is at the stroke's first point. */
 export function drawText(ctx: CanvasRenderingContext2D, s: Stroke): void {
   const t = s.text
   if (!t) return
   ctx.save()
-  ctx.font = `600 ${t.fs}px ${TEXT_FONT}`
+  ctx.font = fontCss(t, t.fs)
   ctx.fillStyle = s.color
   ctx.textAlign = 'left'
   ctx.textBaseline = 'top'
   ctx.fillText(t.s, s.pts[0], s.pts[1])
+  if (t.u) ctx.fillRect(s.pts[0], s.pts[1] + t.fs * 1.06, ctx.measureText(t.s).width, Math.max(1.5, t.fs / 14))
   ctx.restore()
 }
 

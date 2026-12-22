@@ -15,7 +15,7 @@ export interface InkXf {
 export const IDENTITY: InkXf = { k: 1, tx: 0, ty: 0 }
 
 export function inkXf(page: Pick<Page, 'bg' | 'plane' | 'size' | 'orient'>): InkXf {
-  if (!isPlane(page.bg)) return IDENTITY
+  if (!isPlane(page.bg) || page.bg === 'plane3d') return IDENTITY
   const { w, h } = pageSize(page)
   const r = resolvePlane(page.bg, page.plane)
   return { k: r.ppu / PPU_DEFAULT, tx: r.ox * w, ty: r.oy * h }
