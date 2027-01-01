@@ -1,5 +1,6 @@
 import { getStroke } from 'perfect-freehand'
 import { fontCss, type FontStyle } from './fonts'
+import { runsWidth, type Run } from './richtext'
 import type { Stroke } from './types'
 
 /** Smooth outline polygon of a stroke (perfect-freehand), in logical px. */
@@ -40,6 +41,12 @@ export function textWidth(text: string, fs: number, font: FontStyle = {}): numbe
   return text.length * fs * 0.6
 }
 
+/** width of a stored label, with or without mixed styles */
+export function labelWidth(t: { s: string; fs: number; rich?: Run[] } & FontStyle): number {
+  const plain = textWidth(t.s, t.fs, t) // also prepares the measuring canvas
+  return t.rich && measureCtx ? runsWidth(measureCtx, t.rich, t.ff, t.fs) : plain
+}
+
 export function strokeBounds(s: Stroke): { x0: number; y0: number; x1: number; y1: number } {
   let x0 = Infinity
   let y0 = Infinity
@@ -53,7 +60,7 @@ export function strokeBounds(s: Stroke): { x0: number; y0: number; x1: number; y
   }
   if (s.text) {
     add(s.pts[0], s.pts[1])
-    add(s.pts[0] + textWidth(s.text.s, s.text.fs, s.text), s.pts[1] + s.text.fs * 1.25)
+    add(s.pts[0] + labelWidth(s.text), s.pts[1] + s.text.fs * 1.25)
     return { x0, y0, x1, y1 }
   }
   if (s.shape) {

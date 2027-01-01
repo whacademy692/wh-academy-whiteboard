@@ -1,5 +1,6 @@
 import type { BgDot, BgLine, BgShape } from './bgshape'
 import { fontCss } from './fonts'
+import { drawRuns } from './richtext'
 import { strokePolygon } from './geometry'
 import { draw3D } from './three'
 import { planeShape } from './plane'
@@ -220,6 +221,11 @@ export function drawText(ctx: CanvasRenderingContext2D, s: Stroke): void {
   ctx.fillStyle = s.color
   ctx.textAlign = 'left'
   ctx.textBaseline = 'top'
+  if (t.rich) {
+    drawRuns(ctx, t.rich, t.ff, t.fs, s.pts[0], s.pts[1])
+    ctx.restore()
+    return
+  }
   ctx.fillText(t.s, s.pts[0], s.pts[1])
   if (t.u) ctx.fillRect(s.pts[0], s.pts[1] + t.fs * 1.06, ctx.measureText(t.s).width, Math.max(1.5, t.fs / 14))
   ctx.restore()

@@ -62,6 +62,8 @@ export interface TextMeta {
   b?: boolean
   i?: boolean
   u?: boolean
+  /** only when words of one label differ in colour or style */
+  rich?: import('./richtext').Run[]
 }
 
 export type Background =

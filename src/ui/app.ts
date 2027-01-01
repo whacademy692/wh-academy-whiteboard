@@ -46,6 +46,7 @@ import {
 } from '../core/types'
 import { boardToPdf, downloadBlob, safeFileName, savePdf } from '../export/pdf'
 import { h, modal, toast } from './dom'
+import { isPC, keyName } from '../core/richtext'
 
 export interface AppConfig {
   kind: BoardKind
@@ -252,6 +253,10 @@ export class App {
       if (document.visibilityState === 'hidden') flush()
     })
     window.addEventListener('keydown', (e) => this.onKey(e))
+    // toolbar buttons and colours must not take the focus from a label that is being typed
+    this.root.addEventListener('mousedown', (e) => {
+      if (this.active.textOpen && (e.target as HTMLElement).closest('button')) e.preventDefault()
+    }, true)
   }
 
   private async createBoard(): Promise<void> {
@@ -642,6 +647,13 @@ export class App {
   }
 
   private pickColor(c: string): void {
+    // while a label is being typed the colour goes to the selected words, or to what is typed next
+    if (this.active.formatText('c', c)) {
+      this.color = c
+      this.renderBar()
+      this.renderQuick()
+      return
+    }
     if (this.tool === 'select' && this.active.selection.length) this.active.recolorSelection(c)
     else if (this.tool === 'eraser' || this.tool === 'hand') this.tool = 'pen'
     this.color = c
@@ -719,9 +731,10 @@ export class App {
       onChange({ fs: TEXT_PX[Number(fz.value)] })
     })
     const tg = (k: 'b' | 'i' | 'u', label: string, name: string, on: boolean) => {
-      const b = h('button', { class: `btn btn--f${k}` + (on ? ' is-on' : ''), type: 'button', 'aria-pressed': on, 'aria-label': name, title: name }, label)
+      const b = h('button', { class: `btn btn--f${k}` + (on ? ' is-on' : ''), type: 'button', 'aria-pressed': on, 'aria-label': name, title: isPC() ? `${name} (${keyName(k)})` : name }, label)
+      if (isPC()) b.append(h('kbd', {}, keyName(k)))
       b.addEventListener('mousedown', (e) => e.preventDefault())
-      b.addEventListener('click', () => onChange({ [k]: !on }))
+      b.addEventListener('click', () => { if (!this.active.formatText(k)) onChange({ [k]: !on }) })
       return b
     }
     wrap.append(ff, fz, tg('b', 'B', 'Bold', cur.b !== false), tg('i', 'I', 'Italic', !!cur.i), tg('u', 'U', 'Underline', !!cur.u))
@@ -757,7 +770,7 @@ export class App {
           this.saveStyle()
           this.renderBar()
         }, this.font, this.sizeIdx.text),
-        h('span', { class: 'fld__t' }, 'Click, type, press Enter. Double-click a label to edit it.'),
+        h('span', { class: 'fld__t' }, 'Click and type, then press Enter. Click a label to edit it, drag ✥ to move it, select words to colour or style them.'),
       )
       for (const sym of ['θ', 'α', 'β', 'π', 'λ', 'Δ', '∠', '°', '√', '²', '³', '±', '×', '÷', '≤', '≥', '≠', '∞', '→']) {
         const b = h('button', { class: 'btn btn--sym', type: 'button', 'aria-label': `Insert ${sym}` }, sym)
@@ -1608,7 +1621,7 @@ export class App {
 
   private onKey(e: KeyboardEvent): void {
     const t = e.target as HTMLElement | null
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
     const mod = e.ctrlKey || e.metaKey
     const k = e.key.toLowerCase()
     const sel = this.active.selection.length > 0

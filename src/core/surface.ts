@@ -1,6 +1,7 @@
 import { boundsOf, copyStrokes, rubStroke, transformStroke } from './edit'
 import { fontCss, type FontStyle } from './fonts'
 import { hitAlong, strokeHit, strokePolygon, textWidth } from './geometry'
+import { fillRuns, parseRuns, type Run } from './richtext'
 import { defaultView } from './three'
 import { History, makeDelOp, type Op } from './history'
 import { IDENTITY, inkXf, rebaseStrokes, sameXf, type InkXf } from './inkxf'
@@ -107,7 +108,7 @@ export class Surface {
     ox0: number
     oy0: number
   } | null = null
-  private editor: { input: HTMLInputElement; x: number; y: number; fs: number; color: string; done: boolean; font: FontStyle; old?: Stroke } | null = null
+  private editor: { input: HTMLDivElement; box: HTMLDivElement; base: Omit<Run, 't'>; x: number; y: number; from: number[]; fs: number; color: string; done: boolean; dragging: boolean; font: FontStyle; old?: Stroke } | null = null
   private cssW = 0
   private cssH = 0
   private dpr = 1
@@ -775,7 +776,9 @@ export class Surface {
     }
     if (tool === 'text') {
       this.activeId = null
-      this.beginText(x, y, ts)
+      const old = this.labelAt(x, y)
+      if (old) this.beginText(old.pts[0], old.pts[1], ts, old, e)
+      else this.beginText(x, y, ts)
       return
     }
     if (tool === 'point') {
@@ -898,7 +901,7 @@ export class Surface {
       return
     }
     if (this.selDrag) {
-      this.selectUp()
+      this.selectUp(e)
       return
     }
     if (this.panDrag) {
@@ -954,6 +957,18 @@ export class Surface {
     this.current = null
     this.clearLive()
     if (!s || !this.page || !this.hist) return
+    // a tap (no drag) with the pen on a label opens it for typing instead of leaving a dot
+    if (s.tool === 'pen' && s.pts.length >= 3) {
+      const slack = 4 / this.xf().k
+      let still = true
+      for (let i = 3; i + 2 < s.pts.length; i += 3) if (Math.hypot(s.pts[i] - s.pts[0], s.pts[i + 1] - s.pts[1]) > slack) still = false
+      const old = still ? this.labelAt(s.pts[0], s.pts[1]) : undefined
+      if (old) {
+        this.render()
+        this.beginText(old.pts[0], old.pts[1], this.opts.getTool(), old, e)
+        return
+      }
+    }
     this.commitMany([s])
   }
 
@@ -1059,24 +1074,46 @@ export class Surface {
 
   // ---- text labels and points ----------------------------------------------
 
-  /** Open a small text box on the page at ink position (x, y). */
-  private beginText(x: number, y: number, ts: ToolState, old?: Stroke): void {
+  private labelAt(x: number, y: number): Stroke | undefined {
+    const tol = 4 / this.s / this.xf().k
+    return [...(this.page?.strokes ?? [])].reverse().find((s) => s.text && !s.point && strokeHit(s, x, y, tol))
+  }
+
+  /** Open a small text box on the page at ink position (x, y). Words in it can be coloured or restyled. */
+  private beginText(x: number, y: number, ts: ToolState, old?: Stroke, at?: MouseEvent): void {
     if (!this.page) return
+    this.commitText()
     const k = this.xf().k
-    const fs = ts.size / k
-    const input = document.createElement('input')
-    input.type = 'text'
+    const font = old?.text ?? { ...ts.font }
+    const color = old ? old.color : ts.color
+    // the box itself is plain; bold, italic and underline are tags inside it so that each can be switched off
+    const base = { b: false, i: false, u: false, c: color }
+    const input = document.createElement('div')
     input.className = 'surface__text'
-    input.maxLength = 120
-    input.autocomplete = 'off'
+    input.contentEditable = 'true'
     input.spellcheck = false
+    input.setAttribute('role', 'textbox')
     input.setAttribute('aria-label', 'Type the label, then press Enter')
-    this.editor = { input, x, y, fs: old?.text ? old.text.fs : fs, color: old ? old.color : ts.color, done: false, font: old?.text ?? { ...ts.font }, old }
-    if (old?.text) input.value = old.text.s
+    if (old?.text) fillRuns(input, old.text.rich ?? [{ t: old.text.s, b: old.text.b !== false, i: !!old.text.i, u: !!old.text.u, c: color }], color)
+    const grip = document.createElement('button')
+    grip.type = 'button'
+    grip.className = 'surface__grip'
+    grip.title = 'Drag to move this text'
+    grip.setAttribute('aria-label', 'Move this text')
+    grip.textContent = '✥'
+    const box = document.createElement('div')
+    box.className = 'surface__tbox'
+    box.append(grip, input)
+    this.editor = { input, box, base, x, y, from: [x, y], fs: old?.text ? old.text.fs : ts.size / k, color, done: false, dragging: false, font, old }
+    const ed = this.editor
     this.placeEditor()
     input.addEventListener('keydown', (ev) => {
       ev.stopPropagation()
-      if (ev.key === 'Enter') {
+      const key = ev.key.toLowerCase()
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (key === 'b' || key === 'i' || key === 'u')) {
+        ev.preventDefault()
+        this.formatText(key)
+      } else if (ev.key === 'Enter') {
         ev.preventDefault()
         this.commitText()
       } else if (ev.key === 'Escape') {
@@ -1084,9 +1121,66 @@ export class Surface {
         this.cancelText()
       }
     })
-    input.addEventListener('blur', () => this.commitText())
-    this.el.append(input)
+    input.addEventListener('paste', (ev) => {
+      ev.preventDefault()
+      document.execCommand('insertText', false, (ev.clipboardData?.getData('text/plain') ?? '').replace(/\s+/g, ' '))
+    })
+    input.addEventListener('drop', (ev) => ev.preventDefault())
+    // the toolbar's font list may take the focus; the toolbar's buttons and colours do not
+    input.addEventListener('blur', () => { if (!ed.dragging) this.commitText() })
+    box.addEventListener('pointerdown', (ev) => ev.stopPropagation())
+    grip.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault()
+      ed.dragging = true
+      grip.setPointerCapture(ev.pointerId)
+      let last = [ev.clientX, ev.clientY]
+      const move = (m: PointerEvent) => {
+        const scale = this.xf().k * this.s
+        ed.x += (m.clientX - last[0]) / scale
+        ed.y += (m.clientY - last[1]) / scale
+        last = [m.clientX, m.clientY]
+        this.placeEditor()
+      }
+      const up = () => {
+        ed.dragging = false
+        grip.removeEventListener('pointermove', move)
+        grip.removeEventListener('pointerup', up)
+        grip.removeEventListener('pointercancel', up)
+        input.focus()
+      }
+      grip.addEventListener('pointermove', move)
+      grip.addEventListener('pointerup', up)
+      grip.addEventListener('pointercancel', up)
+    })
+    this.el.append(box)
     input.focus()
+    const sel = window.getSelection()
+    let range = at && document.caretRangeFromPoint ? document.caretRangeFromPoint(at.clientX, at.clientY) : null
+    if (!range || !input.contains(range.startContainer)) {
+      let last: Node = input
+      while (last.lastChild) last = last.lastChild
+      range = document.createRange()
+      range.setStart(last, last.nodeType === 3 ? (last.nodeValue ?? '').length : 0)
+      range.collapse(true)
+    }
+    sel?.removeAllRanges()
+    sel?.addRange(range)
+    document.execCommand('styleWithCSS', false, 'false')
+    if (!old && font.b !== false) document.execCommand('bold')
+    if (!old && font.i) document.execCommand('italic')
+    if (!old && font.u) document.execCommand('underline')
+    this.opts.onSelect?.()
+  }
+
+  /** Bold, italic, underline or a colour on the selected words (or on what is typed next). */
+  formatText(what: 'b' | 'i' | 'u' | 'c', color?: string): boolean {
+    const ed = this.editor
+    if (!ed) return false
+    if (document.activeElement !== ed.input) ed.input.focus()
+    document.execCommand('styleWithCSS', false, 'false')
+    if (what === 'c') document.execCommand('foreColor', false, color)
+    else document.execCommand(what === 'b' ? 'bold' : what === 'i' ? 'italic' : 'underline')
+    return true
   }
 
   private placeEditor(): void {
@@ -1096,12 +1190,11 @@ export class Surface {
     const px = x.tx + x.k * ed.x
     const py = x.ty + x.k * ed.y
     const size = Math.max(18, ed.fs * x.k * this.s)
+    ed.box.style.left = `${this.tx + px * this.s}px`
+    ed.box.style.top = `${this.ty + py * this.s}px`
     const st = ed.input.style
-    st.left = `${this.tx + px * this.s}px`
-    st.top = `${this.ty + py * this.s}px`
-    st.fontSize = `${size}px`
+    st.font = fontCss({ ff: ed.font.ff, b: ed.base.b }, size)
     st.color = ed.color
-    st.font = fontCss(ed.font, size)
     st.minWidth = `${Math.max(120, size * 4)}px`
   }
 
@@ -1109,12 +1202,8 @@ export class Surface {
   insertText(sym: string): void {
     const ed = this.editor
     if (!ed) return
-    const inp = ed.input
-    const a = inp.selectionStart ?? inp.value.length
-    const b = inp.selectionEnd ?? a
-    inp.value = inp.value.slice(0, a) + sym + inp.value.slice(b)
-    inp.setSelectionRange(a + sym.length, a + sym.length)
-    inp.focus()
+    if (document.activeElement !== ed.input) ed.input.focus()
+    document.execCommand('insertText', false, sym)
   }
 
   get textOpen(): boolean {
@@ -1126,7 +1215,7 @@ export class Surface {
     if (!ed) return
     ed.done = true
     this.editor = null
-    ed.input.remove()
+    ed.box.remove()
   }
 
   commitText(): void {
@@ -1134,20 +1223,39 @@ export class Surface {
     if (!ed || ed.done || !this.page || !this.hist) return
     ed.done = true
     this.editor = null
-    const text = ed.input.value.replace(/\s+/g, ' ').trim()
-    ed.input.remove()
-    const { ff, b, i, u } = ed.font
+    const runs = parseRuns(ed.input, ed.base)
+    ed.box.remove()
+    // trim the ends and keep a label to 120 characters
+    let room = 120
+    for (const r of runs) {
+      r.t = r.t.replace(/\s+/g, ' ')
+      if (r === runs[0]) r.t = r.t.replace(/^ /, '')
+      r.t = r.t.slice(0, room)
+      room -= r.t.length
+    }
+    while (runs.length && !runs[runs.length - 1].t.trim()) runs.pop()
+    if (runs.length) runs[runs.length - 1].t = runs[runs.length - 1].t.replace(/\s+$/, '')
+    const text = runs.map((r) => r.t).join('')
+    // one style everywhere is stored on the label; only mixed styles are stored word by word
+    const one = runs.find((r) => r.t.trim())
+    const mixed = !!one && runs.some((r) => r.t.trim() && (r.b !== one.b || r.i !== one.i || r.u !== one.u || r.c !== one.c))
+    const ff = ed.font.ff
+    const b = one ? one.b : ed.base.b
+    const i = one ? one.i : false
+    const u = one ? one.u : false
+    const color = one ? one.c : ed.color
+    const rich = mixed ? runs.filter((r) => r.t) : undefined
     if (ed.old) {
       const old = ed.old
       const before = this.page.strokes.slice()
       const after = text
-        ? before.map((s) => (s === old ? { ...s, text: { ...s.text!, s: text } } : s))
+        ? before.map((s) => (s === old ? { ...s, color, pts: [ed.x, ed.y, ...s.pts.slice(2)], text: { ...s.text!, s: text, b, i, u, rich } } : s))
         : before.filter((s) => s !== old)
       this.swap(before, after)
       return
     }
     if (!text) return
-    this.commitMany([{ id: uid(), tool: 'pen', color: ed.color, size: 1, pts: [ed.x, ed.y, 0.5], pen: false, text: { s: text, fs: ed.fs, ff, b, i, u } }])
+    this.commitMany([{ id: uid(), tool: 'pen', color, size: 1, pts: [ed.x, ed.y, 0.5], pen: false, text: { s: text, fs: ed.fs, ff, b, i, u, rich } }])
   }
 
   // ---- select, move, resize, copy ------------------------------------------
@@ -1270,10 +1378,19 @@ export class Surface {
     this.scheduleRender()
   }
 
-  private selectUp(): void {
+  private selectUp(e?: PointerEvent): void {
     const d = this.selDrag
     this.selDrag = null
     if (!d || !this.page) return
+    if (e && !e.shiftKey && d.mode !== 'scale' && Math.hypot(d.x - d.x0, d.y - d.y0) * this.xf().k < 4) {
+      const old = this.labelAt(d.x0, d.y0)
+      if (old) {
+        this.page.strokes = d.before
+        this.render()
+        this.beginText(old.pts[0], old.pts[1], this.opts.getTool(), old, e)
+        return
+      }
+    }
     if (d.mode === 'box') {
       const x0 = Math.min(d.x0, d.x)
       const x1 = Math.max(d.x0, d.x)
@@ -1336,17 +1453,19 @@ export class Surface {
   recolorSelection(color: string): void {
     if (!this.page || !this.selection.length) return
     const before = this.page.strokes.slice()
-    this.swap(before, before.map((s) => (this.sel.has(s.id) ? { ...s, color } : s)))
+    this.swap(before, before.map((s) => (this.sel.has(s.id) ? { ...s, color, ...(s.text?.rich ? { text: { ...s.text, rich: s.text.rich.map((r) => ({ ...r, c: color })) } } : {}) } : s)))
   }
 
   /** Change font or size (in screen px at the start) of the selected labels. */
   restyleSelection(patch: FontStyle & { fs?: number }): void {
+    const words: Partial<Run> = {}
+    for (const key of ['b', 'i', 'u'] as const) if (patch[key] !== undefined) words[key] = patch[key]
     if (!this.page || !this.selection.some((s) => s.text)) return
     const before = this.page.strokes.slice()
     const k = this.xf().k
     this.swap(
       before,
-      before.map((s) => (this.sel.has(s.id) && s.text ? { ...s, text: { ...s.text, ...patch, fs: patch.fs ? patch.fs / k : s.text.fs } } : s)),
+      before.map((s) => (this.sel.has(s.id) && s.text ? { ...s, text: { ...s.text, ...patch, fs: patch.fs ? patch.fs / k : s.text.fs, rich: s.text.rich?.map((r) => ({ ...r, ...words })) } } : s)),
     )
   }
 

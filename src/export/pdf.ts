@@ -1,6 +1,7 @@
 import { BRAND_FONT, BRAND_NAME, brandBox, logoDataUrl } from '../core/brand'
 import { fontCss } from '../core/fonts'
-import { strokePolygon, textWidth } from '../core/geometry'
+import { strokePolygon, labelWidth } from '../core/geometry'
+import { drawRuns } from '../core/richtext'
 import { draw3D } from '../core/three'
 import { inkXf, type InkXf } from '../core/inkxf'
 import { BG_COLOR, HIGHLIGHT_ALPHA, HL_ALPHA, SHAPE_FILL_ALPHA, backgroundShape, dashFor } from '../core/render'
@@ -112,7 +113,7 @@ function textImage(doc: Doc, s: Stroke, xf: InkXf): void {
   if (!t) return
   const SC = 3
   const fsPage = t.fs * xf.k
-  const wPage = textWidth(t.s, t.fs, t) * xf.k + 4
+  const wPage = labelWidth(t) * xf.k + 4
   const hPage = fsPage * 1.4
   const c = document.createElement('canvas')
   c.width = Math.max(1, Math.ceil(wPage * SC))
@@ -122,8 +123,9 @@ function textImage(doc: Doc, s: Stroke, xf: InkXf): void {
   ctx.font = fontCss(t, fsPage * SC)
   ctx.fillStyle = s.color
   ctx.textBaseline = 'top'
-  ctx.fillText(t.s, 0, 0)
-  if (t.u) ctx.fillRect(0, fsPage * SC * 1.06, ctx.measureText(t.s).width, Math.max(SC, (fsPage * SC) / 14))
+  if (t.rich) drawRuns(ctx, t.rich, t.ff, fsPage * SC, 0, 0)
+  else ctx.fillText(t.s, 0, 0)
+  if (t.u && !t.rich) ctx.fillRect(0, fsPage * SC * 1.06, ctx.measureText(t.s).width, Math.max(SC, (fsPage * SC) / 14))
   doc.addImage(c.toDataURL('image/png'), 'PNG', xf.tx + xf.k * s.pts[0], xf.ty + xf.k * s.pts[1], wPage, hPage)
 }
 
